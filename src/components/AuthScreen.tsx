@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  GraduationCap,
   Lock,
   Mail,
   Phone,
@@ -14,9 +15,6 @@ import type { AuthFormErrors, StudentUser } from '../types';
 import { validateAuthForm, validateVerificationCode } from '../utils/assignments';
 import {
   checkRegistrationAvailability,
-  DEMO_STUDENT_PASS,
-  DEMO_STUDENT_USERNAME,
-  ensureDemoStudentSeeded,
   loginLocalStudent,
   signUpLocalStudent,
 } from '../utils/storage';
@@ -154,30 +152,11 @@ const PastelBackdropDoodles: React.FC = () => (
 );
 
 /**
- * Square lavender-tinted schoolhouse icon badge matching image_cf3fa9a8.png card header.
+ * Crisp educational icon badge in soft lavender matching the login card header.
  */
-const SchoolBadgeIcon: React.FC = () => (
-  <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#ECEEFF] shrink-0">
-    <svg
-      viewBox="0 0 40 40"
-      className="h-8 w-8"
-      aria-hidden="true"
-    >
-      {/* Flagpole */}
-      <line x1="20" y1="4" x2="20" y2="11" stroke="#334155" strokeWidth="1.8" strokeLinecap="round" />
-      <polygon points="20,4.5 27,6.8 20,9" fill="#EF4444" />
-      {/* Side wings */}
-      <rect x="6" y="19" width="28" height="14" rx="2" fill="#FDE68A" stroke="#334155" strokeWidth="1.5" />
-      {/* Center tower */}
-      <polygon points="12,17 20,10 28,17" fill="#EF4444" stroke="#334155" strokeWidth="1.5" strokeLinejoin="round" />
-      <rect x="13" y="17" width="14" height="16" fill="#FBBF24" stroke="#334155" strokeWidth="1.5" />
-      {/* Arched doorway */}
-      <path d="M17.5 33 V26.5 C17.5 25 22.5 25 22.5 26.5 V33 Z" fill="#3B82F6" stroke="#334155" strokeWidth="1.3" />
-      {/* Windows */}
-      <circle cx="20" cy="20.5" r="2" fill="#FFFFFF" stroke="#334155" strokeWidth="1.2" />
-      <rect x="8.5" y="23" width="2.8" height="4" rx="0.5" fill="#93C5FD" stroke="#334155" strokeWidth="1.1" />
-      <rect x="28.7" y="23" width="2.8" height="4" rx="0.5" fill="#93C5FD" stroke="#334155" strokeWidth="1.1" />
-    </svg>
+const PortalHeaderBadge: React.FC = () => (
+  <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#ECEEFF] ring-1 ring-[#4F52E5]/10 shrink-0">
+    <GraduationCap className="h-6 w-6 text-[#4F52E5]" aria-hidden="true" />
   </div>
 );
 
@@ -190,11 +169,11 @@ const AnimatedStudentCharacter: React.FC = () => {
 
   if (imgFailed) {
     return (
-      <div className="flex h-[440px] w-[245px] items-center justify-center rounded-[28px] border-[5px] border-white bg-gradient-to-b from-[#EEF1FE] to-[#D9EEFF] p-6 text-center shadow-[0_24px_60px_rgba(79,82,229,0.16)]">
+      <div className="flex md:h-[395px] md:w-[208px] lg:h-[465px] lg:w-[244px] items-center justify-center rounded-[28px] border-[5px] border-white bg-gradient-to-b from-[#EEF1FE] to-[#D9EEFF] p-6 text-center shadow-[0_24px_60px_rgba(79,82,229,0.16)]">
         <img
           src="/ontime-mascot-logo.svg"
           alt="OnTime student mascot"
-          className="h-28 w-28 object-contain"
+          className="h-24 w-24 object-contain"
         />
       </div>
     );
@@ -207,7 +186,7 @@ const AnimatedStudentCharacter: React.FC = () => {
         alt="Animated student character leaning on login card and waving"
         referrerPolicy="no-referrer"
         onError={() => setImgFailed(true)}
-        className="block h-[425px] lg:h-[465px] w-[224px] lg:w-[244px] object-cover object-left select-none"
+        className="block md:h-[395px] md:w-[208px] lg:h-[465px] lg:w-[244px] object-cover object-left select-none"
       />
     </div>
   );
@@ -291,15 +270,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       }
       onAuthenticated(result.user);
     }
-  };
-
-  const handleFillDemo = () => {
-    ensureDemoStudentSeeded();
-    setUsername(DEMO_STUDENT_USERNAME);
-    setPassword(DEMO_STUDENT_PASS);
-    setErrors({});
-    setFormError(null);
-    setShowHelpPanel(false);
   };
 
   const handleRegisterDetailsSubmit = (e: React.FormEvent) => {
@@ -446,10 +416,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
           </div>
 
           {/* Floating Rounded White Login Card */}
-          <section className="relative z-10 w-full max-w-[490px] rounded-[28px] bg-white px-6 py-8 sm:px-10 sm:py-10 shadow-[0_24px_64px_rgba(79,82,229,0.12)] border border-white/90">
-            {/* Card Header Badge + Title matching image_cf3fa9a8.png */}
+          <section className="relative z-10 w-full max-w-[440px] lg:max-w-[480px] rounded-[28px] bg-white px-6 py-8 sm:px-9 sm:py-10 shadow-[0_24px_64px_rgba(79,82,229,0.12)] ring-1 ring-slate-900/[0.04]">
+            {/* Card Header Badge + Title */}
             <div className="flex items-center gap-3.5 mb-7">
-              <SchoolBadgeIcon />
+              <PortalHeaderBadge />
               <div className="min-w-0">
                 <h1 className="font-display text-[24px] sm:text-[28px] font-bold tracking-tight text-[#111827] leading-tight">
                   {headingTitle}
@@ -476,7 +446,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   <div>
                     <label
                       htmlFor="login-username"
-                      className="block text-[13px] font-semibold text-[#111827]"
+                      className="block text-[13px] font-semibold text-[#1F2937]"
                     >
                       Username
                     </label>
@@ -493,7 +463,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                         placeholder="Enter your username or ID"
                         autoComplete="username"
                         aria-invalid={Boolean(errors.username)}
-                        className="block h-12 w-full rounded-xl border border-[#E5E7EB] bg-white pl-10 pr-3.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#4F52E5] focus:outline-none focus:ring-4 focus:ring-[#4F52E5]/10"
+                        className={`block h-12 w-full rounded-xl border bg-white pl-10 pr-3.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                          errors.username
+                            ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
+                            : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
+                        }`}
                       />
                     </div>
                     {errors.username && (
@@ -507,7 +481,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   <div>
                     <label
                       htmlFor="login-password"
-                      className="block text-[13px] font-semibold text-[#111827]"
+                      className="block text-[13px] font-semibold text-[#1F2937]"
                     >
                       Password
                     </label>
@@ -524,13 +498,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                         placeholder="••••••••"
                         autoComplete="current-password"
                         aria-invalid={Boolean(errors.password)}
-                        className="block h-12 w-full rounded-xl border border-[#E5E7EB] bg-white pl-10 pr-11 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#4F52E5] focus:outline-none focus:ring-4 focus:ring-[#4F52E5]/10"
+                        className={`block h-12 w-full rounded-xl border bg-white pl-10 pr-11 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                          errors.password
+                            ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
+                            : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
+                        }`}
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((prev) => !prev)}
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        className="absolute inset-y-0 right-0 flex w-11 items-center justify-center text-[#6B7280] hover:text-[#4F52E5] transition-colors"
+                        className="absolute inset-y-0 right-0 flex w-11 items-center justify-center rounded-r-xl text-[#6B7280] hover:text-[#4F52E5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                       >
                         {showPassword ? (
                           <Eye className="h-4 w-4" aria-hidden="true" />
@@ -546,15 +524,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                     )}
                   </div>
 
-                  {/* Remember me & Forgot password / Demo */}
+                  {/* Remember me & Forgot password */}
                   <div className="flex items-center justify-between gap-3 pt-0.5 text-[13px]">
-                    <label className="inline-flex items-center gap-2 cursor-pointer select-none text-[#4B5563]">
+                    <label className="inline-flex min-h-[36px] items-center gap-2 cursor-pointer select-none text-[#4B5563] hover:text-[#111827] transition-colors">
                       <input
                         id="remember-me"
                         type="checkbox"
                         checked={rememberMe}
                         onChange={(e) => setRememberMe(e.target.checked)}
-                        className="h-4 w-4 rounded border-[#D1D5DB] text-[#4F52E5] focus:ring-[#4F52E5]"
+                        className="h-4 w-4 rounded border-[#CBD5E1] accent-[#4F52E5] focus:ring-[#4F52E5]"
                       />
                       <span>Remember me</span>
                     </label>
@@ -562,68 +540,47 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                     <button
                       type="button"
                       onClick={() => setShowHelpPanel((prev) => !prev)}
-                      className="font-semibold text-[#4346D9] hover:underline whitespace-nowrap"
+                      className="min-h-[36px] font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1 whitespace-nowrap transition-colors"
                     >
                       Forgot password?
                     </button>
                   </div>
 
                   {showHelpPanel && (
-                    <div className="rounded-xl border border-[#E0E3FF] bg-[#F5F6FF] p-3 text-xs text-[#374151] space-y-2">
-                      <p>
-                        Student accounts on this device use your saved username and password. Try the demo student or register a new profile.
+                    <div className="rounded-xl border border-[#DDE0FF] bg-[#F5F6FF] p-3.5 text-xs text-[#374151] space-y-2">
+                      <p className="leading-relaxed">
+                        Sign in with the username and password saved on this device, or create a new verified student profile.
                       </p>
-                      <div className="flex flex-wrap items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={handleFillDemo}
-                          className="font-semibold text-[#4346D9] hover:underline"
-                        >
-                          Fill demo ({DEMO_STUDENT_USERNAME} / {DEMO_STUDENT_PASS})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => switchMode('register')}
-                          className="font-medium text-[#4B5563] hover:text-[#111827] hover:underline"
-                        >
-                          Create new account
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => switchMode('register')}
+                        className="font-semibold text-[#4346D9] hover:underline"
+                      >
+                        Register a new student account
+                      </button>
                     </div>
                   )}
 
                   {/* Primary Sign In Button */}
                   <button
                     type="submit"
-                    className="mt-1 h-12 w-full rounded-xl bg-[#4F52E5] px-4 text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] transition-colors"
+                    className="mt-1 h-12 w-full rounded-xl bg-[#4F52E5] px-4 text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
                   >
                     Sign In
                   </button>
                 </form>
 
-                {/* Bottom Demo Hint + Register Now Link */}
-                <div className="mt-5 space-y-2 text-center">
-                  <p className="text-[13px] text-[#4B5563]">
-                    New student?{' '}
-                    <button
-                      type="button"
-                      onClick={() => switchMode('register')}
-                      className="font-semibold text-[#4346D9] hover:underline"
-                    >
-                      Register Now
-                    </button>
-                  </p>
-                  <p className="text-[12px] text-[#6B7280]">
-                    Demo account:{' '}
-                    <button
-                      type="button"
-                      onClick={handleFillDemo}
-                      className="font-semibold text-[#4346D9] hover:underline"
-                    >
-                      {DEMO_STUDENT_USERNAME} / {DEMO_STUDENT_PASS}
-                    </button>
-                  </p>
-                </div>
+                {/* Bottom Register Now Link */}
+                <p className="mt-6 text-center text-[13px] text-[#4B5563]">
+                  New student?{' '}
+                  <button
+                    type="button"
+                    onClick={() => switchMode('register')}
+                    className="font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1 transition-colors"
+                  >
+                    Register Now
+                  </button>
+                </p>
               </>
             ) : registerStep === 'details' ? (
               <>
@@ -657,7 +614,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                         placeholder="jordan.kim"
                         autoComplete="username"
                         aria-invalid={Boolean(errors.username)}
-                        className="block h-11 w-full rounded-xl border border-[#E5E7EB] bg-white pl-10 pr-3.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#4F52E5] focus:outline-none focus:ring-4 focus:ring-[#4F52E5]/10"
+                        className={`block h-11 w-full rounded-xl border bg-white pl-10 pr-3.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                          errors.username
+                            ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
+                            : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
+                        }`}
                       />
                     </div>
                     {errors.username && (
@@ -687,7 +648,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                         placeholder="+1 555 234 5678"
                         autoComplete="tel"
                         aria-invalid={Boolean(errors.phone)}
-                        className="block h-11 w-full rounded-xl border border-[#E5E7EB] bg-white pl-10 pr-3.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#4F52E5] focus:outline-none focus:ring-4 focus:ring-[#4F52E5]/10"
+                        className={`block h-11 w-full rounded-xl border bg-white pl-10 pr-3.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                          errors.phone
+                            ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
+                            : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
+                        }`}
                       />
                     </div>
                     {errors.phone && (
@@ -717,7 +682,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                         placeholder="student@gmail.com"
                         autoComplete="email"
                         aria-invalid={Boolean(errors.email)}
-                        className="block h-11 w-full rounded-xl border border-[#E5E7EB] bg-white pl-10 pr-3.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#4F52E5] focus:outline-none focus:ring-4 focus:ring-[#4F52E5]/10"
+                        className={`block h-11 w-full rounded-xl border bg-white pl-10 pr-3.5 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                          errors.email
+                            ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
+                            : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
+                        }`}
                       />
                     </div>
                     {errors.email && (
@@ -747,13 +716,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                         placeholder="At least 6 characters"
                         autoComplete="new-password"
                         aria-invalid={Boolean(errors.password)}
-                        className="block h-11 w-full rounded-xl border border-[#E5E7EB] bg-white pl-10 pr-11 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#4F52E5] focus:outline-none focus:ring-4 focus:ring-[#4F52E5]/10"
+                        className={`block h-11 w-full rounded-xl border bg-white pl-10 pr-11 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                          errors.password
+                            ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
+                            : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
+                        }`}
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((prev) => !prev)}
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        className="absolute inset-y-0 right-0 flex w-11 items-center justify-center text-[#6B7280] hover:text-[#4F52E5]"
+                        className="absolute inset-y-0 right-0 flex w-11 items-center justify-center rounded-r-xl text-[#6B7280] hover:text-[#4F52E5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                       >
                         {showPassword ? (
                           <Eye className="h-4 w-4" aria-hidden="true" />
@@ -771,7 +744,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
 
                   <button
                     type="submit"
-                    className="mt-1 h-12 w-full rounded-xl bg-[#4F52E5] px-4 text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] transition-colors"
+                    className="mt-1 h-12 w-full rounded-xl bg-[#4F52E5] px-4 text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
                   >
                     Continue to verification
                   </button>
@@ -782,7 +755,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   <button
                     type="button"
                     onClick={() => switchMode('login')}
-                    className="font-semibold text-[#4346D9] hover:underline"
+                    className="font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1 transition-colors"
                   >
                     Sign In
                   </button>
