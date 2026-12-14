@@ -1,0 +1,228 @@
+import React, { useState } from 'react';
+import { CalendarDays, Loader2, Sparkles, WifiOff } from 'lucide-react';
+import type { Assignment, StudyPlanResponse } from '../types';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
+
+interface StudyPlanViewProps {
+  studentName: string;
+  pendingAssignments: Assignment[];
+  plan: StudyPlanResponse | null;
+  onPlanGenerated: (plan: StudyPlanResponse) => void;
+  compact?: boolean;
+}
+
+export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
+  studentName,
+  pendingAssignments,
+  plan,
+  onPlanGenerated,
+  compact = false,
+}) => {
+  const isOnline = useOnlineStatus();
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleGeneratePlan = async () => {
+    setErrorMsg(null);
+
+    if (!isOnline) {
+      setErrorMsg(
+        'You are offline right now. Connect to the internet to generate a Gemini study plan—your assignments remain safely saved on your device.'
+      );
+      return;
+    }
+
+    if (pendingAssignments.length === 0) {
+      setErrorMsg(
+        'You have no pending assignments! Add an assignment first to build a weekly study plan.'
+      );
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const response = await fetch('/api/gemini/plan-week', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          studentName,
+          currentDateIso: new Date().toISOString(),
+          assignments: pendingAssignments.map((a) => ({
+            subject: a.subject,
+            title: a.title,
+            description: a.description,
+            dueDate: a.dueDate,
+            priority: a.priority,
+          })),
+        }),
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Could not generate your study plan.');
+      }
+
+      if (data.plan && Array.isArray(data.plan.days)) {
+        onPlanGenerated(data.plan as StudyPlanResponse);
+      } else {
+        throw new Error('Received an unexpected plan format. Try again.');
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '';
+      const isNetworkFailure =
+        !navigator.onLine ||
+        error instanceof TypeError ||
+        /failed to fetch|networkerror|network request failed/i.test(msg);
+
+      if (isNetworkFailure) {
+        setErrorMsg(
+          'You are offline right now. Connect to the internet to generate a Gemini study plan—your assignments remain safely saved on your device.'
+        );
+      } else {
+        setErrorMsg(msg || 'Unable to generate study plan.');
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <section
+      aria-labelledby="study-plan-heading"
+      className="rounded-2xl border border-slate-100 bg-white p-5 sm:p-6 shadow-[0_4px_20px_rgba(15,23,42,0.04)]"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2 text-xs font-medium text-[#2456F5]">
+            <CalendarDays className="h-4 w-4" aria-hidden="true" />
+            <span>AI Weekly Schedule</span>
+          </div>
+          <h2
+            id="study-plan-heading"
+            className="mt-1 font-display text-lg font-bold text-[#111827]"
+          >
+            Weekly study plan
+          </h2>
+          <p className="mt-1 text-sm text-[#6B7280]">
+            Turn {pendingAssignments.length} pending{' '}
+            {pendingAssignments.length === 1 ? 'assignment' : 'assignments'} into a
+            day-by-day plan.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            void handleGeneratePlan();
+          }}
+          disabled={loading}
+          className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-[#2456F5] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+        >
+          {loading ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              <span>Planning...</span>
+            </>
+          ) : (
+            <>
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <span>Plan my week</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {!isOnline && !errorMsg && (
+        <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-900">
+          <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+          <span>
+            Offline mode active. Tap &ldquo;Plan my week&rdquo; once you are back online.
+          </span>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div
+          role="alert"
+          className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-sm text-amber-900"
+        >
+          {errorMsg}
+        </div>
+      )}
+
+      {plan ? (
+        <div className="mt-5 space-y-4">
+          {plan.summary && (
+            <p className="rounded-xl bg-slate-50 p-3.5 text-sm leading-relaxed text-slate-700 border border-slate-200">
+              {plan.summary}
+            </p>
+          )}
+
+          <div
+            className={
+              compact
+                ? 'space-y-3'
+                : 'grid grid-cols-1 gap-3 md:grid-cols-2'
+            }
+          >
+            {plan.days.map((dayItem, idx) => (
+              <div
+                key={`${dayItem.day}-${idx}`}
+                className="rounded-xl border border-slate-100 bg-[#F8F9FB] p-4"
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <h3 className="font-display text-sm font-bold text-[#111827]">
+                    {dayItem.day}
+                  </h3>
+                  <span className="font-mono text-xs text-[#6B7280]">
+                    {dayItem.dateLabel}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs font-medium text-[#2456F5]">
+                  {dayItem.focus}
+                </p>
+
+                {dayItem.tasks && dayItem.tasks.length > 0 ? (
+                  <ul className="mt-3 space-y-2.5">
+                    {dayItem.tasks.map((task, tIdx) => (
+                      <li
+                        key={`${task.assignmentTitle}-${tIdx}`}
+                        className="border-t border-slate-200 pt-2 text-xs first:border-t-0 first:pt-0"
+                      >
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="font-semibold text-slate-900">
+                            {task.assignmentTitle}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500 whitespace-nowrap shrink-0">
+                            {task.duration}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-slate-600">
+                          {task.subject} · {task.tip}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-2.5 text-xs text-slate-500">
+                    Rest day or light review.
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="mt-5 rounded-2xl border border-dashed border-sky-200 bg-sky-50/40 p-5 text-center">
+          <p className="text-sm font-medium text-slate-700">
+            No study plan generated yet
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Click &ldquo;Plan my week&rdquo; to organize your pending deadlines into
+            manageable daily study blocks.
+          </p>
+        </div>
+      )}
+    </section>
+  );
+};
