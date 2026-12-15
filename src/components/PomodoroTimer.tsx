@@ -1,215 +1,35 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React from 'react';
 import { Pause, Play, RotateCcw, SkipForward, Timer } from 'lucide-react';
-import type { Assignment } from '../types';
+import { usePlanner } from '../context/PlannerContext';
 import {
   formatTimerSeconds,
-  getNextPomodoroPhase,
   getPomodoroProgress,
-  pickDefaultFocusAssignmentId,
   POMODORO_DURATIONS_SEC,
   POMODORO_PHASE_LABELS,
   type PomodoroPhase,
 } from '../utils/pomodoro';
-import { loadPomodoroStats, savePomodoroStats } from '../utils/storage';
-
-interface PomodoroTimerProps {
-  userId: string;
-  pendingAssignments: Assignment[];
-  focusTrigger?: { assignmentId: string; nonce: number } | null;
-}
 
 const PHASES: PomodoroPhase[] = ['focus', 'short_break', 'long_break'];
-const BASE_TITLE = 'OnTime';
 
-function playCompletionChime(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
+export const PomodoroTimer: React.FC = () => {
+  const {
+    pomodoro,
+    pendingAssignments,
+    togglePomodoroRunning,
+    selectPomodoroPhase,
+    resetPomodoro,
+    skipPomodoroPhase,
+    selectPomodoroAssignment,
+  } = usePlanner();
 
-    [523.25, 659.25].forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.16);
-      gain.gain.setValueAtTime(0.08, now + idx * 0.16);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.16 + 0.35);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + idx * 0.16);
-      osc.stop(now + idx * 0.16 + 0.36);
-    });
-
-    window.setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 800);
-  } catch {
-    // Audio playback may be blocked in restricted contexts
-  }
-}
-
-export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
-  userId,
-  pendingAssignments,
-  focusTrigger,
-}) => {
-  const [phase, setPhase] = useState<PomodoroPhase>('focus');
-  const [secondsLeft, setSecondsLeft] = useState<number>(
-    POMODORO_DURATIONS_SEC.focus
-  );
-  const [isRunning, setIsRunning] = useState(false);
-  const [selectedAssignmentId, setSelectedAssignmentId] = useState<string | null>(
-    () => pickDefaultFocusAssignmentId(pendingAssignments, null)
-  );
-  const [stats, setStats] = useState(() => loadPomodoroStats(userId));
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
-
-  const lastTriggerNonceRef = useRef<number>(0);
-
-  // Sync stats when user changes
-  useEffect(() => {
-    setStats(loadPomodoroStats(userId));
-    setIsRunning(false);
-    setPhase('focus');
-    setSecondsLeft(POMODORO_DURATIONS_SEC.focus);
-    setStatusNotice(null);
-  }, [userId]);
-
-  // Keep selected assignment aligned with pending assignments list
-  useEffect(() => {
-    setSelectedAssignmentId((prev) => {
-      if (prev === '__general__') return prev;
-      return pickDefaultFocusAssignmentId(pendingAssignments, prev);
-    });
-  }, [pendingAssignments]);
-
-  // Respond when user clicks "Focus" on an assignment card
-  useEffect(() => {
-    if (!focusTrigger || focusTrigger.nonce === lastTriggerNonceRef.current) {
-      return;
-    }
-    lastTriggerNonceRef.current = focusTrigger.nonce;
-    setSelectedAssignmentId(focusTrigger.assignmentId);
-    setPhase('focus');
-    setSecondsLeft(POMODORO_DURATIONS_SEC.focus);
-    setIsRunning(true);
-    setStatusNotice(null);
-  }, [focusTrigger]);
-
-  const selectedAssignment = useMemo(
-    () =>
-      pendingAssignments.find((item) => item.id === selectedAssignmentId) ?? null,
-    [pendingAssignments, selectedAssignmentId]
-  );
-
-  // Countdown tick
-  useEffect(() => {
-    if (!isRunning) return;
-
-    const timerId = window.setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => window.clearInterval(timerId);
-  }, [isRunning]);
-
-  // Handle phase completion when countdown reaches 0
-  useEffect(() => {
-    if (!isRunning || secondsLeft > 0) return;
-
-    setIsRunning(false);
-    playCompletionChime();
-
-    let nextCompleted = stats.completedSessions;
-    if (phase === 'focus') {
-      nextCompleted = stats.completedSessions + 1;
-      const nextStats = {
-        completedSessions: nextCompleted,
-        totalFocusMinutes: stats.totalFocusMinutes + 25,
-        lastSessionDate: new Date().toISOString().slice(0, 10),
-      };
-      setStats(nextStats);
-      savePomodoroStats(userId, nextStats);
-    }
-
-    const nextPhase = getNextPomodoroPhase(
-      phase,
-      phase === 'focus' ? stats.completedSessions : nextCompleted
-    );
-
-    const finishedLabel =
-      phase === 'focus'
-        ? selectedAssignment
-          ? `Focus block done for "${selectedAssignment.title}". Time for a ${POMODORO_PHASE_LABELS[nextPhase].toLowerCase()}.`
-          : `Focus block complete. Time for a ${POMODORO_PHASE_LABELS[nextPhase].toLowerCase()}.`
-        : 'Break finished. Ready for your next focus block.';
-
-    setStatusNotice(finishedLabel);
-    setPhase(nextPhase);
-    setSecondsLeft(POMODORO_DURATIONS_SEC[nextPhase]);
-
-    if (
-      typeof window !== 'undefined' &&
-      'Notification' in window &&
-      Notification.permission === 'granted'
-    ) {
-      try {
-        new Notification(
-          phase === 'focus' ? 'Pomodoro focus complete' : 'Break time finished',
-          {
-            body: finishedLabel,
-            tag: 'pomodoro-phase-complete',
-          }
-        );
-      } catch {
-        // Ignore restricted notification errors
-      }
-    }
-  }, [isRunning, secondsLeft, phase, stats, userId, selectedAssignment]);
-
-  // Update browser tab title while timer runs
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    if (isRunning) {
-      document.title = `${formatTimerSeconds(secondsLeft)} · ${POMODORO_PHASE_LABELS[phase]} — ${BASE_TITLE}`;
-    } else {
-      document.title = BASE_TITLE;
-    }
-    return () => {
-      document.title = BASE_TITLE;
-    };
-  }, [isRunning, secondsLeft, phase]);
-
-  const handleSelectPhase = (nextPhase: PomodoroPhase) => {
-    setIsRunning(false);
-    setPhase(nextPhase);
-    setSecondsLeft(POMODORO_DURATIONS_SEC[nextPhase]);
-    setStatusNotice(null);
-  };
-
-  const handleReset = () => {
-    setIsRunning(false);
-    setSecondsLeft(POMODORO_DURATIONS_SEC[phase]);
-    setStatusNotice(null);
-  };
-
-  const handleSkip = () => {
-    setIsRunning(false);
-    const nextPhase = getNextPomodoroPhase(phase, stats.completedSessions);
-    setPhase(nextPhase);
-    setSecondsLeft(POMODORO_DURATIONS_SEC[nextPhase]);
-    setStatusNotice(null);
-  };
+  const {
+    phase,
+    secondsLeft,
+    isRunning,
+    selectedAssignmentId,
+    stats,
+    statusNotice,
+  } = pomodoro;
 
   const totalSeconds = POMODORO_DURATIONS_SEC[phase];
   const progressPercent = getPomodoroProgress(secondsLeft, totalSeconds);
@@ -230,7 +50,10 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
           </h2>
         </div>
 
-        <p className="text-xs text-[#6B7280] tabular-nums">
+        <p
+          data-testid="pomodoro-stats-summary"
+          className="text-xs text-[#6B7280] tabular-nums"
+        >
           {stats.completedSessions}{' '}
           {stats.completedSessions === 1 ? 'session' : 'sessions'}
           <span aria-hidden="true"> · </span>
@@ -252,7 +75,7 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => handleSelectPhase(item)}
+              onClick={() => selectPomodoroPhase(item)}
               className={`min-h-[36px] rounded-lg px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 active
                   ? 'bg-[#2456F5] text-white shadow-sm'
@@ -276,11 +99,7 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
         <select
           id="pomodoro-assignment-select"
           value={selectedAssignmentId ?? '__general__'}
-          onChange={(e) => {
-            const val = e.target.value;
-            setSelectedAssignmentId(val);
-            setStatusNotice(null);
-          }}
+          onChange={(e) => selectPomodoroAssignment(e.target.value)}
           className="mt-1 block min-h-[42px] w-full rounded-2xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
         >
           {pendingAssignments.map((item) => (
@@ -342,10 +161,7 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
       <div className="mt-4 flex items-center gap-2">
         <button
           type="button"
-          onClick={() => {
-            setStatusNotice(null);
-            setIsRunning((prev) => !prev);
-          }}
+          onClick={togglePomodoroRunning}
           className={`inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold text-white transition-colors whitespace-nowrap ${
             isBreak
               ? 'bg-emerald-700 hover:bg-emerald-800'
@@ -367,7 +183,7 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
 
         <button
           type="button"
-          onClick={handleReset}
+          onClick={resetPomodoro}
           aria-label="Reset timer"
           className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
         >
@@ -377,7 +193,7 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
 
         <button
           type="button"
-          onClick={handleSkip}
+          onClick={skipPomodoroPhase}
           aria-label="Skip to next phase"
           className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
         >

@@ -6,21 +6,12 @@ import {
   Clock,
   ShieldCheck,
 } from 'lucide-react';
-import type { Assignment, AssignmentFilter } from '../types';
+import type { AssignmentFilter } from '../types';
+import { usePlanner } from '../context/PlannerContext';
 import { getCompletionMetrics } from '../utils/schedule';
 
 interface OverviewPerformanceSectionProps {
-  assignments: Assignment[];
-  stats: {
-    overdue: number;
-    dueSoon: number;
-    safe: number;
-    completed: number;
-  };
-  focusMinutesLogged: number;
-  onSelectFilter: (filter: AssignmentFilter) => void;
-  onSeeAllAssignments: () => void;
-  onOpenPlan: () => void;
+  onScrollToAssignments?: () => void;
 }
 
 /**
@@ -29,14 +20,9 @@ interface OverviewPerformanceSectionProps {
  */
 export const OverviewPerformanceSection: React.FC<
   OverviewPerformanceSectionProps
-> = ({
-  assignments,
-  stats,
-  focusMinutesLogged,
-  onSelectFilter,
-  onSeeAllAssignments,
-  onOpenPlan,
-}) => {
+> = ({ onScrollToAssignments }) => {
+  const { assignments, stats, pomodoro, setFilter, setActiveTab } = usePlanner();
+  const focusMinutesLogged = pomodoro.stats.totalFocusMinutes;
   const { total, completed, percentage } = getCompletionMetrics(assignments);
 
   // Build up to 4 real subject progress bars (or 4 status bars when <2 subjects)
@@ -174,7 +160,10 @@ export const OverviewPerformanceSection: React.FC<
           </h2>
           <button
             type="button"
-            onClick={onSeeAllAssignments}
+            onClick={() => {
+              setFilter('all');
+              onScrollToAssignments?.();
+            }}
             className="text-xs font-medium text-[#6B7280] hover:text-[#111827] transition-colors whitespace-nowrap"
           >
             See all...
@@ -186,7 +175,10 @@ export const OverviewPerformanceSection: React.FC<
             <button
               key={label}
               type="button"
-              onClick={() => onSelectFilter(filterTarget)}
+              onClick={() => {
+                setFilter(filterTarget);
+                onScrollToAssignments?.();
+              }}
               className="group flex flex-col items-center justify-center rounded-2xl bg-white px-3 py-5 text-center shadow-[0_4px_20px_rgba(15,23,42,0.04)] border border-slate-100/90 hover:border-slate-200 hover:shadow-[0_6px_24px_rgba(15,23,42,0.06)] transition-all"
             >
               <div
@@ -216,7 +208,7 @@ export const OverviewPerformanceSection: React.FC<
           </h2>
           <button
             type="button"
-            onClick={onOpenPlan}
+            onClick={() => setActiveTab('plan')}
             className="text-xs font-medium text-[#6B7280] hover:text-[#111827] transition-colors whitespace-nowrap"
           >
             Plan my week...

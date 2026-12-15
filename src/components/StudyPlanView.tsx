@@ -1,23 +1,18 @@
 import React, { useState } from 'react';
 import { CalendarDays, Loader2, Sparkles, WifiOff } from 'lucide-react';
-import type { Assignment, StudyPlanResponse } from '../types';
+import type { StudyPlanResponse } from '../types';
+import { usePlanner } from '../context/PlannerContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
 interface StudyPlanViewProps {
-  studentName: string;
-  pendingAssignments: Assignment[];
-  plan: StudyPlanResponse | null;
-  onPlanGenerated: (plan: StudyPlanResponse) => void;
   compact?: boolean;
 }
 
 export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
-  studentName,
-  pendingAssignments,
-  plan,
-  onPlanGenerated,
   compact = false,
 }) => {
+  const { user, pendingAssignments, studyPlan: plan, saveStudyPlan } = usePlanner();
+  const studentName = user?.name ?? 'Student';
   const isOnline = useOnlineStatus();
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -63,7 +58,7 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
       }
 
       if (data.plan && Array.isArray(data.plan.days)) {
-        onPlanGenerated(data.plan as StudyPlanResponse);
+        saveStudyPlan(data.plan as StudyPlanResponse);
       } else {
         throw new Error('Received an unexpected plan format. Try again.');
       }

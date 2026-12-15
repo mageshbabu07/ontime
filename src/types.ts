@@ -74,3 +74,90 @@ export interface ChatMessage {
   text: string;
   timestamp: string;
 }
+
+export type ActiveTab = 'assignments' | 'plan' | 'focus' | 'coach';
+
+export interface TodoItem {
+  id: string;
+  userId: string;
+  text: string;
+  completed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PendingSyncOperation =
+  | {
+      key: string;
+      kind: 'assignment_upsert';
+      assignment: Assignment;
+      isNew: boolean;
+      queuedAt: string;
+      failedError?: string;
+    }
+  | {
+      key: string;
+      kind: 'assignment_toggle';
+      assignmentId: string;
+      completed: boolean;
+      updatedAt: string;
+      queuedAt: string;
+      failedError?: string;
+    }
+  | {
+      key: string;
+      kind: 'assignment_delete';
+      assignmentId: string;
+      queuedAt: string;
+      failedError?: string;
+    }
+  | {
+      key: string;
+      kind: 'todo_upsert';
+      todo: TodoItem;
+      isNew: boolean;
+      queuedAt: string;
+      failedError?: string;
+    }
+  | {
+      key: string;
+      kind: 'todo_toggle';
+      todoId: string;
+      completed: boolean;
+      updatedAt: string;
+      queuedAt: string;
+      failedError?: string;
+    }
+  | {
+      key: string;
+      kind: 'todo_delete';
+      todoId: string;
+      queuedAt: string;
+      failedError?: string;
+    }
+  | {
+      key: string;
+      kind: 'pomodoro_stats_save';
+      stats: {
+        completedSessions: number;
+        totalFocusMinutes: number;
+        lastSessionDate: string;
+      };
+      queuedAt: string;
+      failedError?: string;
+    }
+  | {
+      key: string;
+      kind: 'study_plan_save';
+      plan: StudyPlanResponse;
+      queuedAt: string;
+      failedError?: string;
+    };
+
+export interface SyncStatusState {
+  pendingCount: number;
+  failedCount: number;
+  isSyncing: boolean;
+  lastError: string | null;
+}
+

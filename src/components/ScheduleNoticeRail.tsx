@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   CalendarDays,
@@ -7,7 +7,7 @@ import {
   Clock,
   Timer,
 } from 'lucide-react';
-import type { Assignment } from '../types';
+import { usePlanner } from '../context/PlannerContext';
 import { formatDisplayDueDate, getDeadlineStatus } from '../utils/assignments';
 import {
   addDays,
@@ -18,15 +18,7 @@ import {
 } from '../utils/schedule';
 
 interface ScheduleNoticeRailProps {
-  assignments: Assignment[];
-  dueWithin24h: Assignment[];
-  now: Date;
-  notificationPermission: NotificationPermission | 'unsupported';
-  onRequestNotifications: () => void;
-  onEditAssignment: (assignment: Assignment) => void;
-  onFocusAssignment: (assignment: Assignment) => void;
-  onOpenPlan: () => void;
-  onAddAssignment: () => void;
+  onFocusRequested?: () => void;
 }
 
 /**
@@ -34,19 +26,32 @@ interface ScheduleNoticeRailProps {
  * from the dashboard reference image using real assignment deadlines and 24h reminders.
  */
 export const ScheduleNoticeRail: React.FC<ScheduleNoticeRailProps> = ({
-  assignments,
-  dueWithin24h,
-  now,
-  notificationPermission,
-  onRequestNotifications,
-  onEditAssignment,
-  onFocusAssignment,
-  onOpenPlan,
-  onAddAssignment,
+  onFocusRequested,
 }) => {
+  const {
+    assignments,
+    dueWithin24h,
+    now,
+    notificationPermission,
+    requestNotifications,
+    openAssignmentModal,
+    focusAssignment,
+    setActiveTab,
+  } = usePlanner();
+
   const [selectedDate, setSelectedDate] = useState<Date>(() => now);
   const selectedDateKey = toDateKey(selectedDate);
   const todayKey = toDateKey(now);
+  const prevTodayKeyRef = useRef(todayKey);
+
+  useEffect(() => {
+    if (prevTodayKeyRef.current !== todayKey) {
+      if (selectedDateKey === prevTodayKeyRef.current) {
+        setSelectedDate(now);
+      }
+      prevTodayKeyRef.current = todayKey;
+    }
+  }, [todayKey, selectedDateKey, now]);
 
   const dayAssignments = useMemo(
     () => getAssignmentsForDateKey(assignments, selectedDateKey),
@@ -147,7 +152,7 @@ export const ScheduleNoticeRail: React.FC<ScheduleNoticeRailProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={() => onEditAssignment(item)}
+                      onClick={() => openAssignmentModal(item)}
                       className="min-w-0 text-left group"
                     >
                       <p className="font-mono text-xs font-semibold text-[#111827] tabular-nums">
@@ -164,7 +169,10 @@ export const ScheduleNoticeRail: React.FC<ScheduleNoticeRailProps> = ({
                   {!item.completed && (
                     <button
                       type="button"
-                      onClick={() => onFocusAssignment(item)}
+                      onClick={() => {
+                        focusAssignment(item);
+                        onFocusRequested?.();
+                      }}
                       aria-label={`Focus on "${item.title}"`}
                       className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-50 text-[#2456F5] hover:bg-blue-50 transition-colors shrink-0"
                     >
@@ -185,7 +193,7 @@ export const ScheduleNoticeRail: React.FC<ScheduleNoticeRailProps> = ({
               </p>
               <button
                 type="button"
-                onClick={onAddAssignment}
+                onClick={() => openAssignmentModal(null)}
                 className="mt-2 text-xs font-semibold text-[#2456F5] hover:underline"
               >
                 Add assignment
@@ -208,7 +216,7 @@ export const ScheduleNoticeRail: React.FC<ScheduleNoticeRailProps> = ({
           )}
           <button
             type="button"
-            onClick={onOpenPlan}
+            onClick={() => setActiveTab('plan')}
             className="text-xs font-medium text-[#6B7280] hover:text-[#111827] transition-colors"
           >
             See all...
@@ -234,7 +242,9 @@ export const ScheduleNoticeRail: React.FC<ScheduleNoticeRailProps> = ({
           {notificationPermission === 'default' && (
             <button
               type="button"
-              onClick={onRequestNotifications}
+              onClick={() => {
+                void requestNotifications();
+              }}
               className="rounded-lg bg-white border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-[#2456F5] hover:bg-slate-50 transition-colors whitespace-nowrap"
             >
               Enable alerts
@@ -250,7 +260,7 @@ export const ScheduleNoticeRail: React.FC<ScheduleNoticeRailProps> = ({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => onEditAssignment(item)}
+                  onClick={() => openAssignmentModal(item)}
                   className="flex w-full items-center gap-3 rounded-xl bg-white p-3.5 text-left shadow-[0_4px_16px_rgba(15,23,42,0.04)] border border-slate-100/90 hover:border-slate-200 transition-colors"
                 >
                   <div

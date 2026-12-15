@@ -18,6 +18,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocFromServer,
   getFirestore,
   limit,
@@ -30,7 +31,14 @@ import {
   where,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import type { Assignment, Priority, StudentUser } from './types';
+import type {
+  Assignment,
+  Priority,
+  StudentUser,
+  StudyPlanResponse,
+  TodoItem,
+} from './types';
+import { TODO_TEXT_MAX_LENGTH } from './utils/todos';
 import {
   DESCRIPTION_MAX_LENGTH,
   DUE_DATE_MAX_LENGTH,
@@ -372,7 +380,7 @@ export async function ensureUserProfileDoc(user: StudentUser): Promise<void> {
       const userRef = doc(db, 'users', user.uid);
       const existingSnap = await getDocFromServer(userRef);
       const cleanName = user.name.trim().slice(0, NAME_MAX_LENGTH) || 'Student';
-      const cleanEmail = (user.email || auth.currentUser?.email || '')
+      const cleanEmail = (auth.currentUser?.email || user.email || '')
         .trim()
         .slice(0, AUTH_EMAIL_MAX_LENGTH);
 
@@ -464,13 +472,18 @@ export async function saveAssignmentToFirestore(
   const path = `users/${assignment.userId}/assignments/${assignment.id}`;
   const docRef = doc(db, `users/${assignment.userId}/assignments`, assignment.id);
 
-  // Enforce blueprint volumetric constraints prior to write
+  // Enforce blueprint volumetric and enum constraints prior to write
+  const allowedPriority: Priority = ['low', 'medium', 'high'].includes(
+    assignment.priority
+  )
+    ? assignment.priority
+    : 'medium';
   const sanitized = {
     subject: assignment.subject.trim().slice(0, SUBJECT_MAX_LENGTH),
     title: assignment.title.trim().slice(0, TITLE_MAX_LENGTH),
     description: assignment.description.trim().slice(0, DESCRIPTION_MAX_LENGTH),
     dueDate: assignment.dueDate.trim().slice(0, DUE_DATE_MAX_LENGTH),
-    priority: assignment.priority,
+    priority: allowedPriority,
     completed: Boolean(assignment.completed),
   };
 
@@ -528,5 +541,325 @@ export async function deleteAssignmentFromFirestore(
     await deleteDoc(docRef);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Lightweight Personal To-Do Checklist (independent of Assignments)         */
+/* -------------------------------------------------------------------------- */
+
+export function subscribeUserTodos(
+  userId: string,
+  onData: (todos: TodoItem[]) => void,
+  onError: (err: Error) => void
+): () => void {
+  const path = `users/${userId}/todos`;
+  const q = query(
+    collection(db, path),
+    where('userId', '==', userId),
+    limit(200)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: TodoItem[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: String(data.id ?? d.id),
+          userId: String(data.userId ?? userId),
+          text: String(data.text ?? ''),
+          completed: Boolean(data.completed),
+          createdAt: toIsoString(data.createdAt),
+          updatedAt: toIsoString(data.updatedAt),
+        };
+      });
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function saveTodoToFirestore(
+  todo: TodoItem,
+  isNew: boolean
+): Promise<void> {
+  const path = `users/${todo.userId}/todos/${todo.id}`;
+  const docRef = doc(db, `users/${todo.userId}/todos`, todo.id);
+  const cleanText = todo.text.trim().slice(0, TODO_TEXT_MAX_LENGTH);
+
+  try {
+    if (isNew) {
+      if (auth.currentUser && auth.currentUser.uid === todo.userId) {
+        await ensureUserProfileDoc(buildStudentUser(auth.currentUser));
+      }
+      await setDoc(docRef, {
+        id: todo.id,
+        userId: todo.userId,
+        text: cleanText,
+        completed: Boolean(todo.completed),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(docRef, {
+        text: cleanText,
+        completed: Boolean(todo.completed),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      isNew ? OperationType.CREATE : OperationType.UPDATE,
+      path
+    );
+  }
+}
+
+export async function toggleTodoInFirestore(
+  userId: string,
+  todoId: string,
+  completed: boolean
+): Promise<void> {
+  const path = `users/${userId}/todos/${todoId}`;
+  const docRef = doc(db, `users/${userId}/todos`, todoId);
+  try {
+    await updateDoc(docRef, {
+      completed: Boolean(completed),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteTodoFromFirestore(
+  userId: string,
+  todoId: string
+): Promise<void> {
+  const path = `users/${userId}/todos/${todoId}`;
+  const docRef = doc(db, `users/${userId}/todos`, todoId);
+  try {
+    await deleteDoc(docRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Pomodoro Focus Statistics (persisted per student in Firestore)            */
+/* -------------------------------------------------------------------------- */
+
+export interface PersistedPomodoroStats {
+  completedSessions: number;
+  totalFocusMinutes: number;
+  lastSessionDate: string;
+}
+
+export function subscribePomodoroStats(
+  userId: string,
+  onData: (stats: PersistedPomodoroStats | null) => void,
+  onError: (err: Error) => void
+): () => void {
+  const path = `users/${userId}/pomodoro/stats`;
+  const docRef = doc(db, `users/${userId}/pomodoro`, 'stats');
+
+  return onSnapshot(
+    docRef,
+    (snapshot) => {
+      if (!snapshot.exists()) {
+        onData(null);
+        return;
+      }
+      const data = snapshot.data();
+      onData({
+        completedSessions: Math.max(0, Math.floor(Number(data.completedSessions) || 0)),
+        totalFocusMinutes: Math.max(0, Math.floor(Number(data.totalFocusMinutes) || 0)),
+        lastSessionDate: String(data.lastSessionDate ?? ''),
+      });
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function savePomodoroStatsToFirestore(
+  userId: string,
+  stats: PersistedPomodoroStats
+): Promise<void> {
+  const path = `users/${userId}/pomodoro/stats`;
+  const docRef = doc(db, `users/${userId}/pomodoro`, 'stats');
+
+  const completedSessions = Math.min(
+    100000,
+    Math.max(0, Math.floor(Number(stats.completedSessions) || 0))
+  );
+  const rawMinutes = Math.min(
+    1000000,
+    Math.max(0, Math.floor(Number(stats.totalFocusMinutes) || 0))
+  );
+  const totalFocusMinutes =
+    completedSessions === 0
+      ? 0
+      : Math.min(completedSessions * 180, Math.max(completedSessions, rawMinutes));
+  const rawDate = String(stats.lastSessionDate ?? '').trim().slice(0, 20);
+  const lastSessionDate = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/.test(
+    rawDate
+  )
+    ? rawDate
+    : '';
+
+  const sanitized = {
+    completedSessions,
+    totalFocusMinutes,
+    lastSessionDate,
+  };
+
+  try {
+    if (auth.currentUser && auth.currentUser.uid === userId) {
+      await ensureUserProfileDoc(buildStudentUser(auth.currentUser));
+    }
+    const existingSnap = await getDoc(docRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data();
+      const serverSessions = Math.min(
+        100000,
+        Math.max(0, Math.floor(Number(existingData.completedSessions) || 0))
+      );
+      const serverMinutes = Math.min(
+        1000000,
+        Math.max(0, Math.floor(Number(existingData.totalFocusMinutes) || 0))
+      );
+      const serverDateRaw = String(existingData.lastSessionDate ?? '').trim();
+      const serverDate = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/.test(
+        serverDateRaw
+      )
+        ? serverDateRaw
+        : '';
+
+      const mergedSessions = Math.max(sanitized.completedSessions, serverSessions);
+      const mergedRawMinutes = Math.max(sanitized.totalFocusMinutes, serverMinutes);
+      const mergedMinutes =
+        mergedSessions === 0
+          ? 0
+          : Math.min(mergedSessions * 180, Math.max(mergedSessions, mergedRawMinutes));
+      const mergedDate =
+        sanitized.lastSessionDate && (!serverDate || sanitized.lastSessionDate >= serverDate)
+          ? sanitized.lastSessionDate
+          : serverDate;
+
+      await updateDoc(docRef, {
+        completedSessions: mergedSessions,
+        totalFocusMinutes: mergedMinutes,
+        lastSessionDate: mergedDate,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(docRef, {
+        userId,
+        ...sanitized,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Weekly Study Plan (persisted per student in Firestore)                    */
+/* -------------------------------------------------------------------------- */
+
+function sanitizeStudyPlanForFirestore(plan: StudyPlanResponse): StudyPlanResponse {
+  return {
+    summary: String(plan.summary ?? '').trim().slice(0, 1000),
+    days: (Array.isArray(plan.days) ? plan.days : []).slice(0, 14).map((d) => ({
+      day: String(d.day ?? '').trim().slice(0, 40) || 'Day',
+      dateLabel: String(d.dateLabel ?? '').trim().slice(0, 60),
+      focus: String(d.focus ?? '').trim().slice(0, 200),
+      tasks: (Array.isArray(d.tasks) ? d.tasks : []).slice(0, 20).map((t) => ({
+        assignmentTitle: String(t.assignmentTitle ?? '').trim().slice(0, 120),
+        subject: String(t.subject ?? '').trim().slice(0, 80),
+        duration: String(t.duration ?? '').trim().slice(0, 40),
+        tip: String(t.tip ?? '').trim().slice(0, 300),
+      })),
+    })),
+  };
+}
+
+export function subscribeStudyPlan(
+  userId: string,
+  onData: (plan: StudyPlanResponse | null) => void,
+  onError: (err: Error) => void
+): () => void {
+  const path = `users/${userId}/studyPlans/current`;
+  const docRef = doc(db, `users/${userId}/studyPlans`, 'current');
+
+  return onSnapshot(
+    docRef,
+    (snapshot) => {
+      if (!snapshot.exists()) {
+        onData(null);
+        return;
+      }
+      const data = snapshot.data();
+      onData({
+        summary: String(data.summary ?? ''),
+        days: Array.isArray(data.days) ? data.days : [],
+      });
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function saveStudyPlanToFirestore(
+  userId: string,
+  plan: StudyPlanResponse
+): Promise<void> {
+  const path = `users/${userId}/studyPlans/current`;
+  const docRef = doc(db, `users/${userId}/studyPlans`, 'current');
+  const sanitized = sanitizeStudyPlanForFirestore(plan);
+
+  try {
+    if (auth.currentUser && auth.currentUser.uid === userId) {
+      await ensureUserProfileDoc(buildStudentUser(auth.currentUser));
+    }
+    const existingSnap = await getDoc(docRef);
+    if (existingSnap.exists()) {
+      await updateDoc(docRef, {
+        summary: sanitized.summary,
+        days: sanitized.days,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(docRef, {
+        userId,
+        summary: sanitized.summary,
+        days: sanitized.days,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

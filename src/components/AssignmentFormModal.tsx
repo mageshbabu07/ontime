@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import type {
-  Assignment,
   AssignmentFormErrors,
   AssignmentFormInput,
   Priority,
 } from '../types';
+import { usePlanner } from '../context/PlannerContext';
 import {
   DESCRIPTION_MAX_LENGTH,
   SUBJECT_MAX_LENGTH,
@@ -13,13 +13,6 @@ import {
   getDefaultDueDateInput,
   validateAssignmentForm,
 } from '../utils/assignments';
-
-interface AssignmentFormModalProps {
-  isOpen: boolean;
-  editingAssignment: Assignment | null;
-  onClose: () => void;
-  onSave: (input: AssignmentFormInput, existingId?: string) => void;
-}
 
 const PRIORITIES: { value: Priority; label: string }[] = [
   { value: 'low', label: 'Low' },
@@ -30,12 +23,14 @@ const PRIORITIES: { value: Priority; label: string }[] = [
 /**
  * Mobile-friendly bottom sheet / desktop modal for adding or editing an assignment.
  */
-export const AssignmentFormModal: React.FC<AssignmentFormModalProps> = ({
-  isOpen,
-  editingAssignment,
-  onClose,
-  onSave,
-}) => {
+export const AssignmentFormModal: React.FC = () => {
+  const {
+    isAssignmentModalOpen: isOpen,
+    editingAssignment,
+    closeAssignmentModal: onClose,
+    saveAssignment: onSave,
+  } = usePlanner();
+
   const [subject, setSubject] = useState('');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');

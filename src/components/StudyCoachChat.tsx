@@ -1,13 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Bot, Loader2, Send, Trash2, WifiOff } from 'lucide-react';
-import type { Assignment, ChatMessage } from '../types';
+import type { ChatMessage } from '../types';
+import { usePlanner } from '../context/PlannerContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
-
-interface StudyCoachChatProps {
-  userId: string;
-  studentName: string;
-  pendingAssignments: Assignment[];
-}
 
 const STARTER_PROMPTS = [
   'What should I work on first today?',
@@ -29,30 +24,38 @@ function renderFormattedText(text: string): React.ReactNode {
   });
 }
 
-export const StudyCoachChat: React.FC<StudyCoachChatProps> = ({
-  userId,
-  studentName,
-  pendingAssignments,
-}) => {
+function readChatHistory(storageKey: string): ChatMessage[] {
+  try {
+    const saved = localStorage.getItem(storageKey);
+    if (saved) {
+      return JSON.parse(saved) as ChatMessage[];
+    }
+  } catch {
+    // ignore parse failures
+  }
+  return [];
+}
+
+export const StudyCoachChat: React.FC = () => {
+  const { user, pendingAssignments } = usePlanner();
+  const userId = user?.uid ?? 'guest';
+  const studentName = user?.name ?? 'Student';
   const isOnline = useOnlineStatus();
   const storageKey = `sat_chat_v1_${userId}`;
 
-  const [messages, setMessages] = useState<ChatMessage[]>(() => {
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) {
-        return JSON.parse(saved) as ChatMessage[];
-      }
-    } catch {
-      // ignore parse failures
-    }
-    return [];
-  });
-
+  const [messages, setMessages] = useState<ChatMessage[]>(() =>
+    readChatHistory(storageKey)
+  );
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Reload isolated conversation thread if userId switches
+  useEffect(() => {
+    setMessages(readChatHistory(storageKey));
+    setErrorMsg(null);
+  }, [storageKey]);
 
   useEffect(() => {
     try {

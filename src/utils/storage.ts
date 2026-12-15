@@ -1,6 +1,14 @@
-import type { Assignment } from '../types';
+import type {
+  Assignment,
+  PendingSyncOperation,
+  StudyPlanResponse,
+  TodoItem,
+} from '../types';
 
 const ASSIGNMENTS_PREFIX = 'sat_assignments_v1_';
+const TODOS_PREFIX = 'sat_todos_v1_';
+const STUDY_PLAN_PREFIX = 'sat_study_plan_v1_';
+const SYNC_QUEUE_PREFIX = 'sat_sync_queue_v1_';
 const NOTIFIED_PREFIX = 'sat_notified_v1_';
 const POMODORO_PREFIX = 'sat_pomodoro_v1_';
 
@@ -111,6 +119,44 @@ export function saveLocalAssignments(userId: string, assignments: Assignment[]):
   writeJson(`${ASSIGNMENTS_PREFIX}${userId}`, assignments);
 }
 
+export function loadLocalTodos(userId: string): TodoItem[] {
+  return readJson<TodoItem[]>(`${TODOS_PREFIX}${userId}`, []);
+}
+
+export function saveLocalTodos(userId: string, todos: TodoItem[]): void {
+  writeJson(`${TODOS_PREFIX}${userId}`, todos);
+}
+
+export function loadLocalStudyPlan(userId: string): StudyPlanResponse | null {
+  return readJson<StudyPlanResponse | null>(`${STUDY_PLAN_PREFIX}${userId}`, null);
+}
+
+export function saveLocalStudyPlan(
+  userId: string,
+  plan: StudyPlanResponse | null
+): void {
+  if (!plan) {
+    try {
+      localStorage.removeItem(`${STUDY_PLAN_PREFIX}${userId}`);
+    } catch {
+      // Ignore storage errors
+    }
+    return;
+  }
+  writeJson(`${STUDY_PLAN_PREFIX}${userId}`, plan);
+}
+
+export function loadSyncQueue(userId: string): PendingSyncOperation[] {
+  return readJson<PendingSyncOperation[]>(`${SYNC_QUEUE_PREFIX}${userId}`, []);
+}
+
+export function saveSyncQueue(
+  userId: string,
+  queue: PendingSyncOperation[]
+): void {
+  writeJson(`${SYNC_QUEUE_PREFIX}${userId}`, queue);
+}
+
 export function getNotifiedMap(userId: string): Record<string, string> {
   return readJson<Record<string, string>>(`${NOTIFIED_PREFIX}${userId}`, {});
 }
@@ -141,3 +187,4 @@ export function savePomodoroStats(
 ): void {
   writeJson(`${POMODORO_PREFIX}${userId}`, stats);
 }
+
