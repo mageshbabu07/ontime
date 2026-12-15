@@ -18,6 +18,7 @@ function getGeminiClient(): GoogleGenAI | null {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: 25000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -48,6 +49,54 @@ async function createServer() {
   });
 
   // Plan My Week endpoint using Gemini 4 Hydrogen
+  function normalizeGeneratedStudyPlan(raw: unknown) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new Error('Generated study plan was not a valid JSON object.');
+    }
+    const obj = raw as { summary?: unknown; days?: unknown };
+    if (!Array.isArray(obj.days)) {
+      throw new Error('Generated study plan did not include a days array.');
+    }
+
+    const days = obj.days.slice(0, 7).map((entry, dayIdx) => {
+      const d =
+        typeof entry === 'object' && entry !== null ? (entry as Record<string, unknown>) : {};
+      const rawTasks = Array.isArray(d.tasks) ? d.tasks : [];
+
+      const normalizedTasks = rawTasks.map((tEntry) => {
+        const t =
+          typeof tEntry === 'object' && tEntry !== null
+            ? (tEntry as Record<string, unknown>)
+            : {};
+        return {
+          assignmentTitle:
+            String(t.assignmentTitle ?? '').trim().slice(0, 120) || 'Study focus block',
+          subject: String(t.subject ?? '').trim().slice(0, 80) || 'General',
+          duration: String(t.duration ?? '').trim().slice(0, 40) || '30 min',
+          tip: String(t.tip ?? '').trim().slice(0, 300),
+        };
+      });
+
+      if (normalizedTasks.length > 2) {
+        throw new Error(
+          'Generated study plan exceeded the maximum of 2 focused study blocks per day. Please regenerate.'
+        );
+      }
+
+      return {
+        day: String(d.day ?? '').trim().slice(0, 40) || `Day ${dayIdx + 1}`,
+        dateLabel: String(d.dateLabel ?? '').trim().slice(0, 60),
+        focus: String(d.focus ?? '').trim().slice(0, 200),
+        tasks: normalizedTasks,
+      };
+    });
+
+    return {
+      summary: String(obj.summary ?? '').trim().slice(0, 1000),
+      days,
+    };
+  }
+
   app.post('/api/gemini/plan-week', async (req, res) => {
     const ai = getGeminiClient();
     if (!ai) {
@@ -83,7 +132,7 @@ async function createServer() {
       `Current date/time: ${currentDateIso || new Date().toISOString()}`,
       `Pending assignments (JSON):`,
       JSON.stringify(sanitizedList, null, 2),
-      `Create a practical, realistic 7-day day-by-day study plan starting today that prioritizes urgent and high-priority deadlines without burning out the student.`,
+      `Create a practical, realistic 7-day day-by-day study plan starting today that prioritizes urgent and high-priority deadlines without burning out the student. Include at most 7 days and NO MORE THAN 2 focused study blocks per day (combine related assignments into a cohesive study block when needed). Every study block must have a non-empty assignmentTitle, subject, and duration.`,
     ].join('\n\n');
 
     try {
@@ -92,10 +141,11 @@ async function createServer() {
         contents: prompt,
         config: {
           systemInstruction:
-            'You are an organized, encouraging academic study planner for college and high school students. Return a concise, actionable 7-day study schedule in valid JSON matching the requested schema. Keep tips short and practical.',
+            'You are an organized, encouraging academic study planner for college and high school students. Return a concise, actionable 7-day study schedule (maximum 7 days, maximum 2 focused study blocks per day) in valid JSON matching the requested schema. Always provide non-empty assignmentTitle, subject, and duration for every block, and keep tips short and practical.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
+            required: ['summary', 'days'],
             properties: {
               summary: {
                 type: Type.STRING,
@@ -104,8 +154,10 @@ async function createServer() {
               },
               days: {
                 type: Type.ARRAY,
+                maxItems: '7',
                 items: {
                   type: Type.OBJECT,
+                  required: ['day', 'dateLabel', 'focus', 'tasks'],
                   properties: {
                     day: {
                       type: Type.STRING,
@@ -121,8 +173,10 @@ async function createServer() {
                     },
                     tasks: {
                       type: Type.ARRAY,
+                      maxItems: '2',
                       items: {
                         type: Type.OBJECT,
+                        required: ['assignmentTitle', 'subject', 'duration', 'tip'],
                         properties: {
                           assignmentTitle: { type: Type.STRING },
                           subject: { type: Type.STRING },
@@ -146,12 +200,28 @@ async function createServer() {
       });
 
       const rawText = (response.text ?? '{}').trim();
-      const plan = JSON.parse(rawText);
+      const parsed = JSON.parse(rawText);
+      const plan = normalizeGeneratedStudyPlan(parsed);
       res.json({ plan });
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Failed to generate study plan.';
+      const isTimeout =
+        /timeout|timed out|abort|deadline-exceeded/i.test(message) ||
+        (error as { code?: unknown })?.code === 'UND_ERR_HEADERS_TIMEOUT';
+      const isValidationError =
+        /exceeded the maximum of 2 focused study blocks/i.test(message) ||
+        /was not a valid JSON object|did not include a days array/i.test(message);
+
       console.error('Gemini plan-week error:', error);
+      if (isTimeout) {
+        res.status(504).json({ error: 'Gemini request timed out. Please try again.' });
+        return;
+      }
+      if (isValidationError) {
+        res.status(422).json({ error: message });
+        return;
+      }
       res.status(500).json({ error: message });
     }
   });

@@ -222,11 +222,30 @@ export function getSyncStatusSummary(
  * Distinguishes transient connectivity errors (wait for reconnect) from hard write errors.
  */
 export function isRetryableNetworkError(error: unknown): boolean {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return true;
+  }
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  if (
+    code === 'permission-denied' ||
+    code === 'invalid-argument' ||
+    code === 'not-found' ||
+    code === 'already-exists' ||
+    code === 'study-plan-conflict'
+  ) {
+    return false;
+  }
+  if (/unavailable|deadline-exceeded|aborted|resource-exhausted/i.test(code)) {
     return true;
   }
   const msg = error instanceof Error ? error.message : String(error ?? '');
-  return /client is offline|unavailable|network|failed to fetch|deadline-exceeded/i.test(
+  if (/permission-denied|invalid-argument|study-plan-conflict/i.test(msg)) {
+    return false;
+  }
+  return /client is offline|unavailable|aborted|deadline-exceeded|network|failed to fetch|timed out|timeout/i.test(
     msg
   );
 }

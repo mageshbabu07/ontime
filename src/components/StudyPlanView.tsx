@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CalendarDays, Loader2, Sparkles, WifiOff } from 'lucide-react';
 import type { StudyPlanResponse } from '../types';
+import { sanitizeStudyPlanForFirestore } from '../firebase';
 import { usePlanner } from '../context/PlannerContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
@@ -58,7 +59,7 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
       }
 
       if (data.plan && Array.isArray(data.plan.days)) {
-        saveStudyPlan(data.plan as StudyPlanResponse);
+        saveStudyPlan(sanitizeStudyPlanForFirestore(data.plan as StudyPlanResponse));
       } else {
         throw new Error('Received an unexpected plan format. Try again.');
       }

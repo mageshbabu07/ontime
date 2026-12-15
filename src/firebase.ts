@@ -18,12 +18,12 @@ import {
   collection,
   deleteDoc,
   doc,
-  getDoc,
   getDocFromServer,
   getFirestore,
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -42,6 +42,8 @@ import { TODO_TEXT_MAX_LENGTH } from './utils/todos';
 import {
   DESCRIPTION_MAX_LENGTH,
   DUE_DATE_MAX_LENGTH,
+  isValidFirestoreId,
+  isValidIsoDueDate,
   NAME_MAX_LENGTH,
   SUBJECT_MAX_LENGTH,
   TITLE_MAX_LENGTH,
@@ -89,6 +91,10 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -107,7 +113,11 @@ export function handleFirestoreError(
     path,
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  const err = new Error(JSON.stringify(errInfo));
+  if (code) {
+    (err as { code?: string }).code = code;
+  }
+  throw err;
 }
 
 async function testConnection() {
@@ -127,6 +137,27 @@ const inFlightProfileEnsure = new Map<string, Promise<void>>();
 
 export function buildStudentUser(fbUser: User): StudentUser {
   return toStudentUser(fbUser);
+}
+
+function assertVerifiedCurrentUser(userId: string): User {
+  const current = auth.currentUser;
+  if (!current || current.uid !== userId) {
+    throw new Error('Authentication mismatch: active user does not own this record.');
+  }
+  if (!current.emailVerified) {
+    throw new Error('Email verification is required before syncing cloud data.');
+  }
+  if (!isValidFirestoreId(userId)) {
+    throw new Error('Invalid student identifier.');
+  }
+  return current;
+}
+
+function getFirebaseErrorCode(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    return String((error as { code?: unknown }).code || '');
+  }
+  return '';
 }
 
 /**
@@ -427,6 +458,13 @@ export function subscribeUserAssignments(
   onError: (err: Error) => void
 ): () => void {
   const path = `users/${userId}/assignments`;
+  try {
+    assertVerifiedCurrentUser(userId);
+  } catch (err) {
+    onError(err instanceof Error ? err : new Error(String(err)));
+    return () => {};
+  }
+
   const q = query(
     collection(db, path),
     where('userId', '==', userId),
@@ -488,22 +526,67 @@ export async function saveAssignmentToFirestore(
   };
 
   try {
+    const currentUser = assertVerifiedCurrentUser(assignment.userId);
+    if (!isValidFirestoreId(assignment.id)) {
+      throw new Error('Invalid assignment identifier.');
+    }
+    if (!sanitized.subject) {
+      throw new Error('Assignment subject cannot be empty.');
+    }
+    if (!sanitized.title) {
+      throw new Error('Assignment title cannot be empty.');
+    }
+    if (!isValidIsoDueDate(sanitized.dueDate)) {
+      throw new Error('Assignment due date must use YYYY-MM-DD or ISO date-time format.');
+    }
+
     if (isNew) {
-      if (auth.currentUser && auth.currentUser.uid === assignment.userId) {
-        await ensureUserProfileDoc(buildStudentUser(auth.currentUser));
+      await ensureUserProfileDoc(buildStudentUser(currentUser));
+      try {
+        await setDoc(docRef, {
+          id: assignment.id,
+          userId: assignment.userId,
+          ...sanitized,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (createErr) {
+        const code = getFirebaseErrorCode(createErr);
+        if (code === 'already-exists' || code === 'permission-denied') {
+          const serverSnap = await getDocFromServer(docRef);
+          if (serverSnap.exists()) {
+            await updateDoc(docRef, {
+              ...sanitized,
+              updatedAt: serverTimestamp(),
+            });
+            return;
+          }
+        }
+        throw createErr;
       }
-      await setDoc(docRef, {
-        id: assignment.id,
-        userId: assignment.userId,
-        ...sanitized,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
     } else {
-      await updateDoc(docRef, {
-        ...sanitized,
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await updateDoc(docRef, {
+          ...sanitized,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (updateErr) {
+        if (getFirebaseErrorCode(updateErr) === 'not-found') {
+          const serverSnap = await getDocFromServer(docRef);
+          if (!serverSnap.exists()) {
+            await ensureUserProfileDoc(buildStudentUser(currentUser));
+            await setDoc(docRef, {
+              id: assignment.id,
+              userId: assignment.userId,
+              ...sanitized,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            return;
+          }
+        }
+        throw updateErr;
+      }
     }
   } catch (error) {
     handleFirestoreError(
@@ -522,6 +605,10 @@ export async function toggleAssignmentInFirestore(
   const path = `users/${userId}/assignments/${assignmentId}`;
   const docRef = doc(db, `users/${userId}/assignments`, assignmentId);
   try {
+    assertVerifiedCurrentUser(userId);
+    if (!isValidFirestoreId(assignmentId)) {
+      throw new Error('Invalid assignment identifier.');
+    }
     await updateDoc(docRef, {
       completed: Boolean(completed),
       updatedAt: serverTimestamp(),
@@ -538,6 +625,10 @@ export async function deleteAssignmentFromFirestore(
   const path = `users/${userId}/assignments/${assignmentId}`;
   const docRef = doc(db, `users/${userId}/assignments`, assignmentId);
   try {
+    assertVerifiedCurrentUser(userId);
+    if (!isValidFirestoreId(assignmentId)) {
+      throw new Error('Invalid assignment identifier.');
+    }
     await deleteDoc(docRef);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -554,6 +645,13 @@ export function subscribeUserTodos(
   onError: (err: Error) => void
 ): () => void {
   const path = `users/${userId}/todos`;
+  try {
+    assertVerifiedCurrentUser(userId);
+  } catch (err) {
+    onError(err instanceof Error ? err : new Error(String(err)));
+    return () => {};
+  }
+
   const q = query(
     collection(db, path),
     where('userId', '==', userId),
@@ -595,24 +693,65 @@ export async function saveTodoToFirestore(
   const cleanText = todo.text.trim().slice(0, TODO_TEXT_MAX_LENGTH);
 
   try {
+    const currentUser = assertVerifiedCurrentUser(todo.userId);
+    if (!isValidFirestoreId(todo.id)) {
+      throw new Error('Invalid to-do identifier.');
+    }
+    if (!cleanText) {
+      throw new Error('To-do text cannot be empty.');
+    }
+
     if (isNew) {
-      if (auth.currentUser && auth.currentUser.uid === todo.userId) {
-        await ensureUserProfileDoc(buildStudentUser(auth.currentUser));
+      await ensureUserProfileDoc(buildStudentUser(currentUser));
+      try {
+        await setDoc(docRef, {
+          id: todo.id,
+          userId: todo.userId,
+          text: cleanText,
+          completed: Boolean(todo.completed),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (createErr) {
+        const code = getFirebaseErrorCode(createErr);
+        if (code === 'already-exists' || code === 'permission-denied') {
+          const serverSnap = await getDocFromServer(docRef);
+          if (serverSnap.exists()) {
+            await updateDoc(docRef, {
+              text: cleanText,
+              completed: Boolean(todo.completed),
+              updatedAt: serverTimestamp(),
+            });
+            return;
+          }
+        }
+        throw createErr;
       }
-      await setDoc(docRef, {
-        id: todo.id,
-        userId: todo.userId,
-        text: cleanText,
-        completed: Boolean(todo.completed),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
     } else {
-      await updateDoc(docRef, {
-        text: cleanText,
-        completed: Boolean(todo.completed),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await updateDoc(docRef, {
+          text: cleanText,
+          completed: Boolean(todo.completed),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (updateErr) {
+        if (getFirebaseErrorCode(updateErr) === 'not-found') {
+          const serverSnap = await getDocFromServer(docRef);
+          if (!serverSnap.exists()) {
+            await ensureUserProfileDoc(buildStudentUser(currentUser));
+            await setDoc(docRef, {
+              id: todo.id,
+              userId: todo.userId,
+              text: cleanText,
+              completed: Boolean(todo.completed),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            return;
+          }
+        }
+        throw updateErr;
+      }
     }
   } catch (error) {
     handleFirestoreError(
@@ -631,6 +770,10 @@ export async function toggleTodoInFirestore(
   const path = `users/${userId}/todos/${todoId}`;
   const docRef = doc(db, `users/${userId}/todos`, todoId);
   try {
+    assertVerifiedCurrentUser(userId);
+    if (!isValidFirestoreId(todoId)) {
+      throw new Error('Invalid to-do identifier.');
+    }
     await updateDoc(docRef, {
       completed: Boolean(completed),
       updatedAt: serverTimestamp(),
@@ -647,6 +790,10 @@ export async function deleteTodoFromFirestore(
   const path = `users/${userId}/todos/${todoId}`;
   const docRef = doc(db, `users/${userId}/todos`, todoId);
   try {
+    assertVerifiedCurrentUser(userId);
+    if (!isValidFirestoreId(todoId)) {
+      throw new Error('Invalid to-do identifier.');
+    }
     await deleteDoc(docRef);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -669,6 +816,13 @@ export function subscribePomodoroStats(
   onError: (err: Error) => void
 ): () => void {
   const path = `users/${userId}/pomodoro/stats`;
+  try {
+    assertVerifiedCurrentUser(userId);
+  } catch (err) {
+    onError(err instanceof Error ? err : new Error(String(err)));
+    return () => {};
+  }
+
   const docRef = doc(db, `users/${userId}/pomodoro`, 'stats');
 
   return onSnapshot(
@@ -728,52 +882,63 @@ export async function savePomodoroStatsToFirestore(
   };
 
   try {
-    if (auth.currentUser && auth.currentUser.uid === userId) {
-      await ensureUserProfileDoc(buildStudentUser(auth.currentUser));
-    }
-    const existingSnap = await getDoc(docRef);
-    if (existingSnap.exists()) {
-      const existingData = existingSnap.data();
-      const serverSessions = Math.min(
-        100000,
-        Math.max(0, Math.floor(Number(existingData.completedSessions) || 0))
-      );
-      const serverMinutes = Math.min(
-        1000000,
-        Math.max(0, Math.floor(Number(existingData.totalFocusMinutes) || 0))
-      );
-      const serverDateRaw = String(existingData.lastSessionDate ?? '').trim();
-      const serverDate = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/.test(
-        serverDateRaw
-      )
-        ? serverDateRaw
-        : '';
+    const currentUser = assertVerifiedCurrentUser(userId);
+    await ensureUserProfileDoc(buildStudentUser(currentUser));
 
-      const mergedSessions = Math.max(sanitized.completedSessions, serverSessions);
-      const mergedRawMinutes = Math.max(sanitized.totalFocusMinutes, serverMinutes);
-      const mergedMinutes =
-        mergedSessions === 0
-          ? 0
-          : Math.min(mergedSessions * 180, Math.max(mergedSessions, mergedRawMinutes));
-      const mergedDate =
-        sanitized.lastSessionDate && (!serverDate || sanitized.lastSessionDate >= serverDate)
-          ? sanitized.lastSessionDate
-          : serverDate;
+    await runTransaction(db, async (transaction) => {
+      const existingSnap = await transaction.get(docRef);
+      if (existingSnap.exists()) {
+        const existingData = existingSnap.data();
+        const serverSessions = Math.min(
+          100000,
+          Math.max(0, Math.floor(Number(existingData.completedSessions) || 0))
+        );
+        const serverMinutes = Math.min(
+          1000000,
+          Math.max(0, Math.floor(Number(existingData.totalFocusMinutes) || 0))
+        );
+        const serverDateRaw = String(existingData.lastSessionDate ?? '').trim();
+        const serverDate = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/.test(
+          serverDateRaw
+        )
+          ? serverDateRaw
+          : '';
 
-      await updateDoc(docRef, {
-        completedSessions: mergedSessions,
-        totalFocusMinutes: mergedMinutes,
-        lastSessionDate: mergedDate,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(docRef, {
-        userId,
-        ...sanitized,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+        const rawMergedSessions = Math.max(sanitized.completedSessions, serverSessions);
+        const mergedMinutes =
+          rawMergedSessions === 0 && serverMinutes === 0
+            ? 0
+            : Math.min(
+                1000000,
+                Math.max(serverMinutes, sanitized.totalFocusMinutes, rawMergedSessions)
+              );
+        const mergedSessions = Math.min(
+          100000,
+          Math.max(
+            rawMergedSessions,
+            mergedMinutes > 0 ? Math.ceil(mergedMinutes / 180) : 0
+          )
+        );
+        const mergedDate =
+          sanitized.lastSessionDate && (!serverDate || sanitized.lastSessionDate >= serverDate)
+            ? sanitized.lastSessionDate
+            : serverDate;
+
+        transaction.update(docRef, {
+          completedSessions: mergedSessions,
+          totalFocusMinutes: mergedMinutes,
+          lastSessionDate: mergedDate,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        transaction.set(docRef, {
+          userId,
+          ...sanitized,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -783,20 +948,39 @@ export async function savePomodoroStatsToFirestore(
 /*  Weekly Study Plan (persisted per student in Firestore)                    */
 /* -------------------------------------------------------------------------- */
 
-function sanitizeStudyPlanForFirestore(plan: StudyPlanResponse): StudyPlanResponse {
+export const STUDY_PLAN_MAX_DAYS = 7;
+export const STUDY_PLAN_MAX_TASKS_PER_DAY = 2;
+
+export function isLegacyStudyPlanExceedingLimits(plan: StudyPlanResponse): boolean {
+  if (!plan || !Array.isArray(plan.days)) return false;
+  if (plan.days.length > STUDY_PLAN_MAX_DAYS) return true;
+  return plan.days.some(
+    (d) => Array.isArray(d?.tasks) && d.tasks.length > STUDY_PLAN_MAX_TASKS_PER_DAY
+  );
+}
+
+export function sanitizeStudyPlanForFirestore(
+  plan: StudyPlanResponse
+): StudyPlanResponse {
   return {
     summary: String(plan.summary ?? '').trim().slice(0, 1000),
-    days: (Array.isArray(plan.days) ? plan.days : []).slice(0, 14).map((d) => ({
-      day: String(d.day ?? '').trim().slice(0, 40) || 'Day',
-      dateLabel: String(d.dateLabel ?? '').trim().slice(0, 60),
-      focus: String(d.focus ?? '').trim().slice(0, 200),
-      tasks: (Array.isArray(d.tasks) ? d.tasks : []).slice(0, 20).map((t) => ({
-        assignmentTitle: String(t.assignmentTitle ?? '').trim().slice(0, 120),
-        subject: String(t.subject ?? '').trim().slice(0, 80),
-        duration: String(t.duration ?? '').trim().slice(0, 40),
-        tip: String(t.tip ?? '').trim().slice(0, 300),
+    days: (Array.isArray(plan.days) ? plan.days : [])
+      .slice(0, STUDY_PLAN_MAX_DAYS)
+      .map((d, idx) => ({
+        day: String(d?.day ?? '').trim().slice(0, 40) || `Day ${idx + 1}`,
+        dateLabel: String(d?.dateLabel ?? '').trim().slice(0, 60),
+        focus: String(d?.focus ?? '').trim().slice(0, 200),
+        tasks: (Array.isArray(d?.tasks) ? d.tasks : [])
+          .slice(0, STUDY_PLAN_MAX_TASKS_PER_DAY)
+          .map((t) => ({
+            assignmentTitle:
+              String(t?.assignmentTitle ?? '').trim().slice(0, 120) ||
+              'Study focus block',
+            subject: String(t?.subject ?? '').trim().slice(0, 80) || 'General',
+            duration: String(t?.duration ?? '').trim().slice(0, 40) || '30 min',
+            tip: String(t?.tip ?? '').trim().slice(0, 300),
+          })),
       })),
-    })),
   };
 }
 
@@ -806,6 +990,13 @@ export function subscribeStudyPlan(
   onError: (err: Error) => void
 ): () => void {
   const path = `users/${userId}/studyPlans/current`;
+  try {
+    assertVerifiedCurrentUser(userId);
+  } catch (err) {
+    onError(err instanceof Error ? err : new Error(String(err)));
+    return () => {};
+  }
+
   const docRef = doc(db, `users/${userId}/studyPlans`, 'current');
 
   return onSnapshot(
@@ -815,6 +1006,7 @@ export function subscribeStudyPlan(
         onData(null);
         return;
       }
+      // Preserve existing legacy plans on read without truncation
       const data = snapshot.data();
       onData({
         summary: String(data.summary ?? ''),
@@ -833,33 +1025,66 @@ export function subscribeStudyPlan(
 
 export async function saveStudyPlanToFirestore(
   userId: string,
-  plan: StudyPlanResponse
+  plan: StudyPlanResponse,
+  queuedAt?: string
 ): Promise<void> {
   const path = `users/${userId}/studyPlans/current`;
   const docRef = doc(db, `users/${userId}/studyPlans`, 'current');
-  const sanitized = sanitizeStudyPlanForFirestore(plan);
 
   try {
-    if (auth.currentUser && auth.currentUser.uid === userId) {
-      await ensureUserProfileDoc(buildStudentUser(auth.currentUser));
+    const currentUser = assertVerifiedCurrentUser(userId);
+    if (isLegacyStudyPlanExceedingLimits(plan)) {
+      throw new Error(
+        'This saved study plan uses an older layout (more than 7 days or 2 study blocks per day). Your saved tasks remain intact locally—tap "Plan my week" to sync an updated 7-day plan.'
+      );
     }
-    const existingSnap = await getDoc(docRef);
-    if (existingSnap.exists()) {
-      await updateDoc(docRef, {
-        summary: sanitized.summary,
-        days: sanitized.days,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(docRef, {
-        userId,
-        summary: sanitized.summary,
-        days: sanitized.days,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+
+    const sanitized = sanitizeStudyPlanForFirestore(plan);
+    await ensureUserProfileDoc(buildStudentUser(currentUser));
+
+    const queuedTimeMs = queuedAt ? new Date(queuedAt).getTime() : Date.now();
+
+    await runTransaction(db, async (transaction) => {
+      const existingSnap = await transaction.get(docRef);
+      if (existingSnap.exists()) {
+        const existingData = existingSnap.data();
+        const serverUpdatedAt = existingData.updatedAt;
+        let serverMs = 0;
+        if (serverUpdatedAt instanceof Timestamp) {
+          serverMs = serverUpdatedAt.toMillis();
+        } else if (serverUpdatedAt && typeof serverUpdatedAt.toDate === 'function') {
+          serverMs = serverUpdatedAt.toDate().getTime();
+        } else if (typeof serverUpdatedAt === 'number') {
+          serverMs = serverUpdatedAt;
+        }
+
+        if (serverMs > 0 && !Number.isNaN(serverMs) && !Number.isNaN(queuedTimeMs) && serverMs > queuedTimeMs + 1000) {
+          const conflictErr = new Error(
+            'Conflict detected: Server study plan was updated more recently than your local change. Local changes preserved for review.'
+          );
+          (conflictErr as any).code = 'study-plan-conflict';
+          throw conflictErr;
+        }
+
+        transaction.update(docRef, {
+          summary: sanitized.summary,
+          days: sanitized.days,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        transaction.set(docRef, {
+          userId,
+          summary: sanitized.summary,
+          days: sanitized.days,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
+    if (typeof error === 'object' && error !== null && (error as any).code === 'study-plan-conflict') {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

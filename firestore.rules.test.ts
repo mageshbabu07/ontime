@@ -238,10 +238,13 @@ function isValidStudyPlanTask(task: unknown): boolean {
   if (!hasExactKeys(task, ['assignmentTitle', 'subject', 'duration', 'tip'])) return false;
   return (
     typeof task.assignmentTitle === 'string' &&
+    task.assignmentTitle.trim().length >= 1 &&
     task.assignmentTitle.length <= 120 &&
     typeof task.subject === 'string' &&
+    task.subject.trim().length >= 1 &&
     task.subject.length <= 80 &&
     typeof task.duration === 'string' &&
+    task.duration.trim().length >= 1 &&
     task.duration.length <= 40 &&
     typeof task.tip === 'string' &&
     task.tip.length <= 300
@@ -259,15 +262,14 @@ function isValidStudyPlanDay(dayItem: unknown): boolean {
     typeof dayItem.focus !== 'string' ||
     dayItem.focus.length > 200 ||
     !Array.isArray(dayItem.tasks) ||
-    dayItem.tasks.length > 20
+    dayItem.tasks.length > 2
   ) {
     return false;
   }
-  if (dayItem.tasks.length === 0) return true;
-  return (
-    isValidStudyPlanTask(dayItem.tasks[0]) &&
-    isValidStudyPlanTask(dayItem.tasks[dayItem.tasks.length - 1])
-  );
+  const size = dayItem.tasks.length;
+  if (size >= 1 && !isValidStudyPlanTask(dayItem.tasks[0])) return false;
+  if (size >= 2 && !isValidStudyPlanTask(dayItem.tasks[1])) return false;
+  return true;
 }
 
 function isValidStudyPlan(
@@ -285,17 +287,17 @@ function isValidStudyPlan(
     typeof data.summary !== 'string' ||
     data.summary.length > 1000 ||
     !Array.isArray(data.days) ||
-    data.days.length > 14 ||
+    data.days.length > 7 ||
     !(data.createdAt instanceof TimestampMarker) ||
     !(data.updatedAt instanceof TimestampMarker)
   ) {
     return false;
   }
-  if (data.days.length === 0) return true;
-  return (
-    isValidStudyPlanDay(data.days[0]) &&
-    isValidStudyPlanDay(data.days[data.days.length - 1])
-  );
+  const size = data.days.length;
+  for (let i = 0; i < size; i++) {
+    if (!isValidStudyPlanDay(data.days[i])) return false;
+  }
+  return true;
 }
 
 function evaluateRule(params: {
@@ -953,6 +955,94 @@ test('Checkpoint 5: Weekly Study Plan access and nested task schema validation',
         createdAt: SERVER_TIME,
         updatedAt: SERVER_TIME,
       },
+    }),
+    false
+  );
+
+  // 7 days (valid) vs 8 days (invalid) simulation check
+  const plan7Days = {
+    ...existingPlanA,
+    days: Array.from({ length: 7 }, (_, i) => ({
+      day: `Day ${i + 1}`,
+      dateLabel: `Dec ${15 + i}`,
+      focus: 'Focus',
+      tasks: [{ assignmentTitle: 'Task', subject: 'Sub', duration: '30m', tip: 'Tip' }],
+    })),
+  };
+  const plan8Days = {
+    ...existingPlanA,
+    days: Array.from({ length: 8 }, (_, i) => ({
+      day: `Day ${i + 1}`,
+      dateLabel: `Dec ${15 + i}`,
+      focus: 'Focus',
+      tasks: [{ assignmentTitle: 'Task', subject: 'Sub', duration: '30m', tip: 'Tip' }],
+    })),
+  };
+  assert.equal(
+    evaluateRule({
+      path: '/users/student_A/studyPlans/current',
+      op: 'create',
+      ctx: studentACtx,
+      incoming: { ...plan7Days, createdAt: SERVER_TIME, updatedAt: SERVER_TIME },
+    }),
+    true
+  );
+  assert.equal(
+    evaluateRule({
+      path: '/users/student_A/studyPlans/current',
+      op: 'create',
+      ctx: studentACtx,
+      incoming: { ...plan8Days, createdAt: SERVER_TIME, updatedAt: SERVER_TIME },
+    }),
+    false
+  );
+
+  // 2 tasks (valid) vs 3 tasks (invalid) per day simulation check
+  const plan3Tasks = {
+    ...existingPlanA,
+    days: [
+      {
+        day: 'Monday',
+        dateLabel: 'Dec 15',
+        focus: 'Focus',
+        tasks: [
+          { assignmentTitle: 'T1', subject: 'Sub', duration: '30m', tip: 'Tip' },
+          { assignmentTitle: 'T2', subject: 'Sub', duration: '30m', tip: 'Tip' },
+          { assignmentTitle: 'T3', subject: 'Sub', duration: '30m', tip: 'Tip' },
+        ],
+      },
+    ],
+  };
+  assert.equal(
+    evaluateRule({
+      path: '/users/student_A/studyPlans/current',
+      op: 'create',
+      ctx: studentACtx,
+      incoming: { ...plan3Tasks, createdAt: SERVER_TIME, updatedAt: SERVER_TIME },
+    }),
+    false
+  );
+
+  // Blank and whitespace-only required task fields rejected
+  const planBlankField = {
+    ...existingPlanA,
+    days: [
+      {
+        day: 'Monday',
+        dateLabel: 'Dec 15',
+        focus: 'Focus',
+        tasks: [
+          { assignmentTitle: '   ', subject: 'Sub', duration: '30m', tip: 'Tip' },
+        ],
+      },
+    ],
+  };
+  assert.equal(
+    evaluateRule({
+      path: '/users/student_A/studyPlans/current',
+      op: 'create',
+      ctx: studentACtx,
+      incoming: { ...planBlankField, createdAt: SERVER_TIME, updatedAt: SERVER_TIME },
     }),
     false
   );

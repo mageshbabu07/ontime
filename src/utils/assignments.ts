@@ -9,13 +9,36 @@ import type {
 } from '../types';
 import { validateEmailAddress } from './auth';
 
-// Validation bounds synchronized with firebase-blueprint.json
+// Validation bounds synchronized with firebase-blueprint.json & firestore.rules
 export const SUBJECT_MAX_LENGTH = 80;
 export const TITLE_MAX_LENGTH = 120;
 export const DESCRIPTION_MAX_LENGTH = 1000;
 export const DUE_DATE_MAX_LENGTH = 40;
 export const NAME_MAX_LENGTH = 80;
 export const EMAIL_MAX_LENGTH = 160;
+export const ID_MAX_LENGTH = 128;
+
+export const VALID_ID_REGEX = /^[a-zA-Z0-9_\-]+$/;
+export const VALID_DUE_DATE_REGEX =
+  /^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])(T([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9](\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})?)?)?$/;
+
+export function isValidFirestoreId(id: string): boolean {
+  return (
+    typeof id === 'string' &&
+    id.length >= 1 &&
+    id.length <= ID_MAX_LENGTH &&
+    VALID_ID_REGEX.test(id)
+  );
+}
+
+export function isValidIsoDueDate(dueDate: string): boolean {
+  const trimmed = dueDate.trim();
+  return (
+    trimmed.length >= 10 &&
+    trimmed.length <= DUE_DATE_MAX_LENGTH &&
+    VALID_DUE_DATE_REGEX.test(trimmed)
+  );
+}
 
 const TWO_DAYS_MS = 48 * 60 * 60 * 1000;
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
@@ -163,8 +186,8 @@ export function validateAssignmentForm(
   const dueRaw = input.dueDate.trim();
   if (!dueRaw) {
     errors.dueDate = 'Due date is required.';
-  } else if (dueRaw.length > DUE_DATE_MAX_LENGTH) {
-    errors.dueDate = 'Invalid due date format.';
+  } else if (!isValidIsoDueDate(dueRaw)) {
+    errors.dueDate = 'Please enter a valid YYYY-MM-DD or date-time due date.';
   } else {
     const parsedDue = parseDueDate(dueRaw);
     if (!parsedDue) {

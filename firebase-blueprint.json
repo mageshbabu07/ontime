@@ -172,7 +172,7 @@
         },
         "days": {
           "type": "array",
-          "description": "Day-by-day study plan entries (up to 14 days)."
+          "description": "Day-by-day study plan entries (up to 7 days, up to 2 tasks per day)."
         },
         "createdAt": {
           "type": "string",

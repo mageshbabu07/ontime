@@ -53,11 +53,9 @@ service cloud.firestore {
         && data.name.trim().size() >= 1
         && data.name.size() <= 80
         && isValidEmailString(data.email)
-        && (
-          !('email' in request.auth.token) ||
-          request.auth.token.email == null ||
-          data.email.lower() == request.auth.token.email.lower()
-        )
+        && 'email' in request.auth.token
+        && request.auth.token.email is string
+        && data.email.lower() == request.auth.token.email.lower()
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -148,13 +146,15 @@ service cloud.firestore {
 
     function isValidStudyPlanTask(task) {
       return task is map
-        && task.keys().hasAll(['assignmentTitle', 'subject', 'duration', 'tip'])
         && task.keys().hasOnly(['assignmentTitle', 'subject', 'duration', 'tip'])
         && task.assignmentTitle is string
+        && task.assignmentTitle.trim().size() >= 1
         && task.assignmentTitle.size() <= 120
         && task.subject is string
+        && task.subject.trim().size() >= 1
         && task.subject.size() <= 80
         && task.duration is string
+        && task.duration.trim().size() >= 1
         && task.duration.size() <= 40
         && task.tip is string
         && task.tip.size() <= 300;
@@ -162,7 +162,6 @@ service cloud.firestore {
 
     function isValidStudyPlanDay(dayItem) {
       return dayItem is map
-        && dayItem.keys().hasAll(['day', 'dateLabel', 'focus', 'tasks'])
         && dayItem.keys().hasOnly(['day', 'dateLabel', 'focus', 'tasks'])
         && dayItem.day is string
         && dayItem.day.trim().size() >= 1
@@ -172,13 +171,9 @@ service cloud.firestore {
         && dayItem.focus is string
         && dayItem.focus.size() <= 200
         && dayItem.tasks is list
-        && dayItem.tasks.size() <= 20
-        && (
-          dayItem.tasks.size() == 0 || (
-            isValidStudyPlanTask(dayItem.tasks[0])
-            && isValidStudyPlanTask(dayItem.tasks[dayItem.tasks.size() - 1])
-          )
-        );
+        && dayItem.tasks.size() <= 2
+        && (dayItem.tasks.size() < 1 || isValidStudyPlanTask(dayItem.tasks[0]))
+        && (dayItem.tasks.size() < 2 || isValidStudyPlanTask(dayItem.tasks[1]));
     }
 
     function isValidStudyPlan(data, userId) {
@@ -195,13 +190,14 @@ service cloud.firestore {
         && data.summary is string
         && data.summary.size() <= 1000
         && data.days is list
-        && data.days.size() <= 14
-        && (
-          data.days.size() == 0 || (
-            isValidStudyPlanDay(data.days[0])
-            && isValidStudyPlanDay(data.days[data.days.size() - 1])
-          )
-        )
+        && data.days.size() <= 7
+        && (data.days.size() < 1 || isValidStudyPlanDay(data.days[0]))
+        && (data.days.size() < 2 || isValidStudyPlanDay(data.days[1]))
+        && (data.days.size() < 3 || isValidStudyPlanDay(data.days[2]))
+        && (data.days.size() < 4 || isValidStudyPlanDay(data.days[3]))
+        && (data.days.size() < 5 || isValidStudyPlanDay(data.days[4]))
+        && (data.days.size() < 6 || isValidStudyPlanDay(data.days[5]))
+        && (data.days.size() < 7 || isValidStudyPlanDay(data.days[6]))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

@@ -346,7 +346,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
           await savePomodoroStatsToFirestore(uid, op.stats);
           return;
         case 'study_plan_save':
-          await saveStudyPlanToFirestore(uid, op.plan);
+          await saveStudyPlanToFirestore(uid, op.plan, op.queuedAt);
           return;
       }
     },
