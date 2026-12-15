@@ -109,21 +109,18 @@ test('validateAssignmentForm accepts valid future assignment and allows past due
   assert.deepEqual(editOverdueErrors, {});
 });
 
-test('validateAuthForm validates login (username + password) and signup (username + phone + Google email + password)', () => {
+test('validateAuthForm validates login (email + password + CAPTCHA) and signup (name + email + password)', () => {
   const signupErrors = validateAuthForm('signup', {
-    username: 'a',
-    phone: '123',
+    name: 'A',
     email: 'not-an-email',
     password: '123',
   });
-  assert.equal(signupErrors.username, 'Username must be at least 3 characters.');
-  assert.equal(signupErrors.phone, 'Enter a valid phone number (7–15 digits).');
-  assert.equal(signupErrors.email, 'Enter a valid Google email address.');
+  assert.equal(signupErrors.name, 'Name must be at least 2 characters.');
+  assert.equal(signupErrors.email, 'Enter a valid email address.');
   assert.equal(signupErrors.password, 'Password must be at least 6 characters.');
 
   const validSignup = validateAuthForm('signup', {
-    username: 'jordan.kim',
-    phone: '+1 555 234 5678',
+    name: 'Jordan Kim',
     email: 'jordan.kim@gmail.com',
     password: 'password123',
   });
@@ -132,7 +129,7 @@ test('validateAuthForm validates login (username + password) and signup (usernam
   const loginMissingCaptcha = validateAuthForm(
     'login',
     {
-      username: 'alex',
+      email: 'alex@campus.edu',
       password: 'password123',
       captcha: 'WRONG',
     },
@@ -143,7 +140,7 @@ test('validateAuthForm validates login (username + password) and signup (usernam
   const loginErrors = validateAuthForm(
     'login',
     {
-      username: 'alex',
+      email: 'alex@campus.edu',
       password: 'password123',
       captcha: 'k7m9p',
     },

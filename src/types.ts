@@ -7,22 +7,9 @@ export type AssignmentFilter = 'all' | 'pending' | 'completed';
 export interface StudentUser {
   uid: string;
   name: string;
-  username?: string;
   email: string;
-  phone?: string;
-  verified?: boolean;
-  authProvider: 'local' | 'google';
-}
-
-export interface LocalUserRecord {
-  uid: string;
-  name: string;
-  username?: string;
-  email: string;
-  phone?: string;
-  verified?: boolean;
-  passwordHash: string;
-  createdAt: string;
+  emailVerified: boolean;
+  authProvider: 'password' | 'google';
 }
 
 export interface Assignment {
@@ -55,11 +42,11 @@ export interface AssignmentFormErrors {
 }
 
 export interface AuthFormErrors {
-  username?: string;
-  phone?: string;
+  name?: string;
   email?: string;
   password?: string;
   captcha?: string;
+  resetEmail?: string;
 }
 
 export interface StudyPlanTask {

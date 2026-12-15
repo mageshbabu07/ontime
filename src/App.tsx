@@ -16,6 +16,7 @@ import {
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   auth,
+  buildStudentUser,
   deleteAssignmentFromFirestore,
   ensureUserProfileDoc,
   saveAssignmentToFirestore,
@@ -39,12 +40,10 @@ import {
 import {
   createSampleAssignments,
   getNotifiedMap,
-  getSavedSession,
   loadLocalAssignments,
   loadPomodoroStats,
   markAssignmentNotified,
   saveLocalAssignments,
-  saveSession,
 } from './utils/storage';
 import { AuthScreen } from './components/AuthScreen';
 import { AssignmentCard } from './components/AssignmentCard';
@@ -76,14 +75,12 @@ const SIDEBAR_NAV: {
 ];
 
 export default function App() {
-  const [user, setUser] = useState<StudentUser | null>(() => getSavedSession());
+  const [user, setUser] = useState<StudentUser | null>(null);
   const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
   const [firebaseUid, setFirebaseUid] = useState<string | null>(null);
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
 
-  const [assignments, setAssignments] = useState<Assignment[]>(() => {
-    const saved = getSavedSession();
-    return saved ? loadLocalAssignments(saved.uid) : [];
-  });
+  const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [filter, setFilter] = useState<AssignmentFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeTab, setActiveTab] = useState<ActiveTab>('assignments');
@@ -106,34 +103,56 @@ export default function App() {
       : 'unsupported'
   );
 
-  // Sync Firebase Auth readiness for Google Sign-In users
+  // Clean up any legacy local auth/session storage keys while preserving assignment caches
+  useEffect(() => {
+    try {
+      localStorage.removeItem('sat_users_v1');
+      localStorage.removeItem('sat_session_v1');
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, []);
+
+  // Firebase Auth is the single source of truth for session state, refresh, login, logout, and verification
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
-      setFirebaseUid(fbUser?.uid ?? null);
-      setFirebaseAuthReady(true);
-      if (fbUser) {
-        const current = getSavedSession();
-        if (!current || current.authProvider === 'google') {
-          const syncedUser: StudentUser = {
-            uid: fbUser.uid,
-            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'Student',
-            email: fbUser.email || '',
-            authProvider: 'google',
-          };
-          saveSession(syncedUser);
-          setUser(syncedUser);
-          void ensureUserProfileDoc(syncedUser).catch(() => {
-            // Offline or transient sync failure is tolerated locally
-          });
-        }
+      if (!fbUser) {
+        setFirebaseUid(null);
+        setUser(null);
+        setUnverifiedEmail(null);
+        setAssignments([]);
+        setStudyPlan(null);
+        setSyncError(null);
+        setFirebaseAuthReady(true);
+        return;
       }
+
+      setFirebaseUid(fbUser.uid);
+
+      if (!fbUser.emailVerified) {
+        setUser(null);
+        setUnverifiedEmail(fbUser.email || null);
+        setAssignments([]);
+        setStudyPlan(null);
+        setFirebaseAuthReady(true);
+        return;
+      }
+
+      const verifiedUser = buildStudentUser(fbUser);
+      setUnverifiedEmail(null);
+      setUser(verifiedUser);
+      setFirebaseAuthReady(true);
+      void ensureUserProfileDoc(verifiedUser).catch(() => {
+        // Offline or transient sync failure is tolerated locally
+      });
     });
+
     return unsubscribe;
   }, []);
 
-  // Load local cached assignments immediately whenever user changes
+  // Load local cached assignments immediately whenever an authenticated verified user signs in
   useEffect(() => {
-    if (!user) {
+    if (!user || !user.emailVerified) {
       setAssignments([]);
       setStudyPlan(null);
       return;
@@ -141,11 +160,11 @@ export default function App() {
     setAssignments(loadLocalAssignments(user.uid));
   }, [user]);
 
-  // Attach Firestore live listener when signed in with Google and online
+  // Attach Firestore live listener for all verified Firebase users
   useEffect(() => {
     if (
       !user ||
-      user.authProvider !== 'google' ||
+      !user.emailVerified ||
       !firebaseAuthReady ||
       firebaseUid !== user.uid
     ) {
@@ -273,7 +292,12 @@ export default function App() {
   );
 
   const handleAuthenticated = (authedUser: StudentUser) => {
-    saveSession(authedUser);
+    if (!authedUser.emailVerified) {
+      setUnverifiedEmail(authedUser.email || null);
+      return;
+    }
+    setUnverifiedEmail(null);
+    setFirebaseUid(authedUser.uid);
     setUser(authedUser);
     setAssignments(loadLocalAssignments(authedUser.uid));
     setActiveTab('assignments');
@@ -285,8 +309,9 @@ export default function App() {
     } catch {
       // Ignore offline signOut errors
     }
-    saveSession(null);
     setUser(null);
+    setUnverifiedEmail(null);
+    setFirebaseUid(null);
     setAssignments([]);
     setStudyPlan(null);
     setSyncError(null);
@@ -337,7 +362,7 @@ export default function App() {
     setAssignments(nextList);
     saveLocalAssignments(user.uid, nextList);
 
-    if (user.authProvider === 'google' && navigator.onLine) {
+    if (user.emailVerified && navigator.onLine) {
       void saveAssignmentToFirestore(targetItem, isNew).catch((err) => {
         setSyncError(err instanceof Error ? err.message : 'Failed to sync to cloud.');
       });
@@ -356,7 +381,7 @@ export default function App() {
     setAssignments(nextList);
     saveLocalAssignments(user.uid, nextList);
 
-    if (user.authProvider === 'google' && navigator.onLine) {
+    if (user.emailVerified && navigator.onLine) {
       void toggleAssignmentInFirestore(user.uid, assignment.id, nextCompleted).catch(
         (err) => {
           setSyncError(err instanceof Error ? err.message : 'Failed to sync status.');
@@ -371,7 +396,7 @@ export default function App() {
     setAssignments(nextList);
     saveLocalAssignments(user.uid, nextList);
 
-    if (user.authProvider === 'google' && navigator.onLine) {
+    if (user.emailVerified && navigator.onLine) {
       void deleteAssignmentFromFirestore(user.uid, assignment.id).catch((err) => {
         setSyncError(err instanceof Error ? err.message : 'Failed to delete from cloud.');
       });
@@ -385,7 +410,7 @@ export default function App() {
     setAssignments(nextList);
     saveLocalAssignments(user.uid, nextList);
 
-    if (user.authProvider === 'google' && navigator.onLine) {
+    if (user.emailVerified && navigator.onLine) {
       for (const sample of samples) {
         void saveAssignmentToFirestore(sample, true).catch(() => {
           // Ignore transient cloud sync issues on demo seed
@@ -414,8 +439,30 @@ export default function App() {
     }
   };
 
-  if (!user) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+  if (!firebaseAuthReady) {
+    return (
+      <div className="bg-login-pastel min-h-screen flex items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-3 rounded-2xl bg-white/95 px-8 py-6 shadow-[0_20px_50px_rgba(79,82,229,0.12)]">
+          <img
+            src="/ontime-mascot-logo.svg"
+            alt="OnTime logo"
+            className="h-12 w-12 object-contain animate-pulse"
+          />
+          <p className="font-display text-sm font-semibold text-[#111827]">
+            Restoring your OnTime session...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user || !user.emailVerified) {
+    return (
+      <AuthScreen
+        unverifiedEmail={unverifiedEmail}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
   }
 
   return (

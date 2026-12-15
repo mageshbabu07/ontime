@@ -1,9 +1,16 @@
 import { initializeApp } from 'firebase/app';
 import {
+  createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  reload,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
+  type User,
 } from 'firebase/auth';
 import {
   collection,
@@ -29,6 +36,7 @@ import {
   SUBJECT_MAX_LENGTH,
   TITLE_MAX_LENGTH,
 } from './utils/assignments';
+import { AUTH_EMAIL_MAX_LENGTH, toStudentUser } from './utils/auth';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -102,17 +110,108 @@ void testConnection();
 const ensuredProfileUids = new Set<string>();
 const inFlightProfileEnsure = new Map<string, Promise<void>>();
 
+export function buildStudentUser(fbUser: User): StudentUser {
+  return toStudentUser(fbUser);
+}
+
+/**
+ * Creates a Firebase email/password account, stores displayName, and dispatches
+ * a real Firebase email verification link. Does NOT write /users/{uid} until verified.
+ */
+export async function registerWithEmail(input: {
+  name: string;
+  email: string;
+  password: string;
+}): Promise<StudentUser> {
+  const cleanName = input.name.trim().slice(0, NAME_MAX_LENGTH);
+  const cleanEmail = input.email.trim();
+  const credential = await createUserWithEmailAndPassword(auth, cleanEmail, input.password);
+
+  if (cleanName) {
+    await updateProfile(credential.user, { displayName: cleanName });
+  }
+
+  await sendEmailVerification(credential.user);
+  return buildStudentUser(credential.user);
+}
+
+/**
+ * Signs in with Firebase email/password. Ensures Firestore profile only when
+ * emailVerified is already true; otherwise returns an unverified StudentUser.
+ */
+export async function signInWithEmail(input: {
+  email: string;
+  password: string;
+}): Promise<{ student: StudentUser; emailVerified: boolean }> {
+  const credential = await signInWithEmailAndPassword(
+    auth,
+    input.email.trim(),
+    input.password
+  );
+  await reload(credential.user);
+
+  if (credential.user.emailVerified) {
+    await credential.user.getIdToken(true);
+    const student = buildStudentUser(credential.user);
+    await ensureUserProfileDoc(student);
+    return { student, emailVerified: true };
+  }
+
+  return {
+    student: buildStudentUser(credential.user),
+    emailVerified: false,
+  };
+}
+
+/**
+ * Re-sends a Firebase verification email to the currently signed-in unverified user.
+ */
+export async function resendVerificationEmail(): Promise<void> {
+  if (!auth.currentUser) {
+    throw new Error('No active unverified session. Please sign in first.');
+  }
+  await sendEmailVerification(auth.currentUser);
+}
+
+/**
+ * Refreshes the Firebase Auth user and ID token, then creates /users/{uid} if verified.
+ */
+export async function checkEmailVerificationStatus(): Promise<{
+  verified: boolean;
+  student: StudentUser | null;
+}> {
+  const current = auth.currentUser;
+  if (!current) {
+    return { verified: false, student: null };
+  }
+
+  await reload(current);
+  if (!current.emailVerified) {
+    return { verified: false, student: buildStudentUser(current) };
+  }
+
+  // Force token refresh so Firestore security rules observe email_verified == true
+  await current.getIdToken(true);
+  const verifiedStudent = buildStudentUser(current);
+  await ensureUserProfileDoc(verifiedStudent);
+  return { verified: true, student: verifiedStudent };
+}
+
+/**
+ * Sends a Firebase password reset email.
+ */
+export async function sendPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
 export async function signInWithGoogle(): Promise<StudentUser> {
   const result = await signInWithPopup(auth, googleProvider);
   const user = result.user;
-  await user.getIdToken();
-  const student: StudentUser = {
-    uid: user.uid,
-    name: (user.displayName || user.email?.split('@')[0] || 'Student').slice(0, NAME_MAX_LENGTH),
-    email: user.email || '',
-    authProvider: 'google',
-  };
-  await ensureUserProfileDoc(student);
+  await user.getIdToken(true);
+  const student = buildStudentUser(user);
+  if (user.emailVerified) {
+    await ensureUserProfileDoc(student);
+  }
   return student;
 }
 
@@ -126,6 +225,10 @@ export async function signOutFirebase(): Promise<void> {
 
 export async function ensureUserProfileDoc(user: StudentUser): Promise<void> {
   if (!auth.currentUser || auth.currentUser.uid !== user.uid) {
+    return;
+  }
+  // Security rules enforce email_verified == true; never write /users/{uid} before verification
+  if (!auth.currentUser.emailVerified) {
     return;
   }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -147,7 +250,9 @@ export async function ensureUserProfileDoc(user: StudentUser): Promise<void> {
       const userRef = doc(db, 'users', user.uid);
       const existingSnap = await getDocFromServer(userRef);
       const cleanName = user.name.trim().slice(0, NAME_MAX_LENGTH) || 'Student';
-      const cleanEmail = (user.email || auth.currentUser?.email || '').trim().slice(0, 160);
+      const cleanEmail = (user.email || auth.currentUser?.email || '')
+        .trim()
+        .slice(0, AUTH_EMAIL_MAX_LENGTH);
 
       if (existingSnap.exists()) {
         await updateDoc(userRef, {
@@ -250,12 +355,7 @@ export async function saveAssignmentToFirestore(
   try {
     if (isNew) {
       if (auth.currentUser && auth.currentUser.uid === assignment.userId) {
-        await ensureUserProfileDoc({
-          uid: assignment.userId,
-          name: auth.currentUser.displayName || auth.currentUser.email?.split('@')[0] || 'Student',
-          email: auth.currentUser.email || '',
-          authProvider: 'google',
-        });
+        await ensureUserProfileDoc(buildStudentUser(auth.currentUser));
       }
       await setDoc(docRef, {
         id: assignment.id,

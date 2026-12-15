@@ -8,34 +8,35 @@ import {
   Lock,
   Mail,
   MailCheck,
-  Phone,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
   User,
 } from 'lucide-react';
 import type { AuthFormErrors, StudentUser } from '../types';
 import { generateCaptchaText, validateAuthForm } from '../utils/assignments';
+import { formatFirebaseAuthError, validateEmailAddress } from '../utils/auth';
 import {
-  checkRegistrationAvailability,
-  DEMO_STUDENT_PASS,
-  DEMO_STUDENT_USERNAME,
-  loginLocalStudent,
-  markLocalStudentVerified,
-  signUpLocalStudent,
-} from '../utils/storage';
-import { signInWithGoogle } from '../firebase';
+  auth,
+  checkEmailVerificationStatus,
+  registerWithEmail,
+  resendVerificationEmail,
+  sendPasswordReset,
+  signInWithEmail,
+  signInWithGoogle,
+  signOutFirebase,
+} from '../firebase';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { OfflineBanner, PWAInstallButton } from './PWAInstallButton';
 import leaningWavingImg from '../assets/images/student_leaning_waving_1797256309568.jpg';
 
 interface AuthScreenProps {
+  unverifiedEmail?: string | null;
   onAuthenticated: (user: StudentUser) => void;
 }
 
 type AuthMode = 'login' | 'register' | 'verify-email';
 
-const REMEMBER_USERNAME_KEY = 'ontime_remembered_username';
+const REMEMBER_EMAIL_KEY = 'ontime_remembered_email';
 
 const CAPTCHA_PALETTE = ['#312E81', '#4338CA', '#1E40AF', '#4F46E5', '#3730A3'];
 
@@ -367,45 +368,84 @@ const CaptchaField: React.FC<CaptchaFieldProps> = ({
   );
 };
 
-export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
-  const isOnline = useOnlineStatus();
-  const [mode, setMode] = useState<AuthMode>('login');
+const GoogleIcon: React.FC = () => (
+  <svg className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+    <path
+      fill="#4285F4"
+      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
+    />
+    <path
+      fill="#34A853"
+      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"
+    />
+    <path
+      fill="#EA4335"
+      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
+    />
+  </svg>
+);
 
-  const [username, setUsername] = useState(() => {
+export const AuthScreen: React.FC<AuthScreenProps> = ({
+  unverifiedEmail,
+  onAuthenticated,
+}) => {
+  const isOnline = useOnlineStatus();
+  const [mode, setMode] = useState<AuthMode>(() =>
+    unverifiedEmail ? 'verify-email' : 'login'
+  );
+
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState(() => {
+    if (unverifiedEmail) return unverifiedEmail;
     try {
-      return localStorage.getItem(REMEMBER_USERNAME_KEY) ?? '';
+      return localStorage.getItem(REMEMBER_EMAIL_KEY) ?? '';
     } catch {
       return '';
     }
   });
   const [rememberMe, setRememberMe] = useState(() => {
     try {
-      return Boolean(localStorage.getItem(REMEMBER_USERNAME_KEY));
+      return Boolean(localStorage.getItem(REMEMBER_EMAIL_KEY));
     } catch {
       return false;
     }
   });
-  const [showHelpPanel, setShowHelpPanel] = useState(false);
 
-  const [phone, setPhone] = useState('');
-  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+
+  const [showForgotPanel, setShowForgotPanel] = useState(false);
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
+  const [resetLoading, setResetLoading] = useState(false);
 
   const [captchaChallenge, setCaptchaChallenge] = useState(() => generateCaptchaText(5));
   const [captchaInput, setCaptchaInput] = useState('');
 
-  const [pendingUser, setPendingUser] = useState<StudentUser | null>(null);
-  const [resendNotice, setResendNotice] = useState<string | null>(null);
+  const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [verifyLoading, setVerifyLoading] = useState(false);
+  const [resendLoading, setResendLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
 
   const [errors, setErrors] = useState<AuthFormErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
-  const [googleLoading, setGoogleLoading] = useState(false);
+
+  useEffect(() => {
+    if (unverifiedEmail) {
+      setEmail(unverifiedEmail);
+      setMode('verify-email');
+    }
+  }, [unverifiedEmail]);
 
   useEffect(() => {
     if (!rememberMe) {
       try {
-        localStorage.removeItem(REMEMBER_USERNAME_KEY);
+        localStorage.removeItem(REMEMBER_EMAIL_KEY);
       } catch {
         // Ignore storage restrictions
       }
@@ -422,19 +462,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
     setMode(nextMode);
     setErrors({});
     setFormError(null);
-    setShowHelpPanel(false);
-    setResendNotice(null);
+    setShowForgotPanel(false);
+    setResetNotice(null);
+    setVerifyNotice(null);
     setCaptchaChallenge(generateCaptchaText(5));
     setCaptchaInput('');
   };
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
     const validation = validateAuthForm(
       'login',
-      { username, password, captcha: captchaInput },
+      { email, password, captcha: captchaInput },
       { expectedCaptcha: captchaChallenge }
     );
     setErrors(validation);
@@ -442,61 +483,50 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       return;
     }
 
-    const result = loginLocalStudent({ username, password });
-    if (result.error) {
-      setFormError(result.error);
-      regenerateCaptcha();
+    if (!isOnline) {
+      setFormError('Signing in requires an active internet connection.');
       return;
     }
 
-    if (result.pendingVerificationUser) {
-      setPendingUser(result.pendingVerificationUser);
-      setEmail(result.pendingVerificationUser.email);
-      setMode('verify-email');
-      return;
-    }
+    setAuthLoading(true);
+    try {
+      const result = await signInWithEmail({ email, password });
 
-    if (result.user) {
       try {
         if (rememberMe) {
-          localStorage.setItem(REMEMBER_USERNAME_KEY, username.trim());
+          localStorage.setItem(REMEMBER_EMAIL_KEY, email.trim());
         } else {
-          localStorage.removeItem(REMEMBER_USERNAME_KEY);
+          localStorage.removeItem(REMEMBER_EMAIL_KEY);
         }
       } catch {
         // Ignore storage restrictions
       }
-      onAuthenticated(result.user);
+
+      if (!result.emailVerified) {
+        setEmail(result.student.email || email.trim());
+        setVerifyNotice(
+          `Your email ${result.student.email || email.trim()} is not verified yet. Open the link in your inbox or resend a verification email.`
+        );
+        setMode('verify-email');
+        return;
+      }
+
+      onAuthenticated(result.student);
+    } catch (error) {
+      setFormError(formatFirebaseAuthError(error));
+      regenerateCaptcha();
+    } finally {
+      setAuthLoading(false);
     }
   };
 
-  const handleDemoQuickLogin = () => {
-    setFormError(null);
-    setErrors({});
-    setUsername(DEMO_STUDENT_USERNAME);
-    setPassword(DEMO_STUDENT_PASS);
-    const result = loginLocalStudent({
-      username: DEMO_STUDENT_USERNAME,
-      password: DEMO_STUDENT_PASS,
-    });
-    if (result.user) {
-      onAuthenticated(result.user);
-    }
-  };
-
-  const handleRegisterSubmit = (e: React.FormEvent) => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
     const validation = validateAuthForm(
       'signup',
-      {
-        username,
-        phone,
-        email,
-        password,
-        captcha: captchaInput,
-      },
+      { name, email, password, captcha: captchaInput },
       { expectedCaptcha: captchaChallenge }
     );
     setErrors(validation);
@@ -504,104 +534,150 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       return;
     }
 
-    const duplicateError = checkRegistrationAvailability({ username, email });
-    if (duplicateError) {
-      setFormError(duplicateError);
-      regenerateCaptcha();
-      return;
-    }
-
-    const result = signUpLocalStudent({
-      username,
-      phone,
-      email,
-      password,
-      verified: false,
-      skipSessionSave: true,
-    });
-    if (result.error) {
-      setFormError(result.error);
-      regenerateCaptcha();
-      return;
-    }
-
-    if (result.user) {
-      setPendingUser(result.user);
-      setResendNotice(`Verification link prepared for ${result.user.email}.`);
-      setMode('verify-email');
-    }
-  };
-
-  const handleConfirmEmailVerification = () => {
-    setFormError(null);
-    const identifier = pendingUser?.uid || pendingUser?.email || email || username;
-    const verifiedUser = markLocalStudentVerified(identifier);
-    if (!verifiedUser) {
-      setFormError('Could not locate your pending registration. Please sign up again.');
-      return;
-    }
-    onAuthenticated(verifiedUser);
-  };
-
-  const handleGoogleVerifyEmail = async () => {
-    setFormError(null);
     if (!isOnline) {
-      setFormError(
-        'Google verification requires an internet connection. Click Verify Email Address above while offline.'
-      );
+      setFormError('Creating an account requires an active internet connection.');
       return;
     }
 
-    if (mode === 'register') {
-      const baseValidation = validateAuthForm('signup', {
-        username,
-        phone,
-        email,
-        password,
-      });
-      setErrors(baseValidation);
-      if (Object.keys(baseValidation).length > 0) {
+    setAuthLoading(true);
+    try {
+      const registeredUser = await registerWithEmail({ name, email, password });
+      setEmail(registeredUser.email || email.trim());
+      setVerifyNotice(
+        `Verification email sent to ${registeredUser.email || email.trim()}. Check your inbox (and spam folder), click the link, then check your status below.`
+      );
+      setMode('verify-email');
+    } catch (error) {
+      setFormError(formatFirebaseAuthError(error));
+      regenerateCaptcha();
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleForgotPasswordToggle = () => {
+    setShowForgotPanel((prev) => {
+      const next = !prev;
+      if (next && !resetEmail.trim() && email.trim()) {
+        setResetEmail(email.trim());
+      }
+      setResetNotice(null);
+      setErrors((curr) => ({ ...curr, resetEmail: undefined }));
+      return next;
+    });
+  };
+
+  const handleSendPasswordReset = async () => {
+    setFormError(null);
+    setResetNotice(null);
+    const emailErr = validateEmailAddress(
+      resetEmail,
+      'Enter your registered student email to reset your password.'
+    );
+    if (emailErr) {
+      setErrors((prev) => ({ ...prev, resetEmail: emailErr }));
+      return;
+    }
+    setErrors((prev) => ({ ...prev, resetEmail: undefined }));
+
+    if (!isOnline) {
+      setFormError('Password reset requires an internet connection.');
+      return;
+    }
+
+    setResetLoading(true);
+    try {
+      await sendPasswordReset(resetEmail);
+      setResetNotice(
+        `Password reset email sent to ${resetEmail.trim()}. Check your inbox to choose a new password.`
+      );
+    } catch (error) {
+      setFormError(formatFirebaseAuthError(error));
+    } finally {
+      setResetLoading(false);
+    }
+  };
+
+  const handleCheckVerificationStatus = async () => {
+    setFormError(null);
+    setVerifyNotice(null);
+    if (!isOnline) {
+      setFormError('Checking verification status requires an active internet connection.');
+      return;
+    }
+
+    setVerifyLoading(true);
+    try {
+      const status = await checkEmailVerificationStatus();
+      if (status.verified && status.student) {
+        onAuthenticated(status.student);
         return;
       }
+      if (!status.student) {
+        setFormError('Session expired. Please sign in again to check verification.');
+        return;
+      }
+      setFormError(
+        'Email is not verified yet. Please click the verification link in your inbox, then check again.'
+      );
+    } catch (error) {
+      setFormError(formatFirebaseAuthError(error));
+    } finally {
+      setVerifyLoading(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setFormError(null);
+    setVerifyNotice(null);
+    if (!isOnline) {
+      setFormError('Resending verification email requires an internet connection.');
+      return;
+    }
+
+    setResendLoading(true);
+    try {
+      await resendVerificationEmail();
+      setVerifyNotice(
+        `Verification email resent to ${targetEmail || 'your inbox'}.`
+      );
+    } catch (error) {
+      setFormError(formatFirebaseAuthError(error));
+    } finally {
+      setResendLoading(false);
+    }
+  };
+
+  const handleBackFromVerification = async () => {
+    try {
+      await signOutFirebase();
+    } catch {
+      // Ignore transient sign-out failure
+    }
+    switchMode('login');
+  };
+
+  const handleGoogleSignIn = async () => {
+    setFormError(null);
+    if (!isOnline) {
+      setFormError('Google sign-in requires an internet connection.');
+      return;
     }
 
     setGoogleLoading(true);
     try {
       const googleUser = await signInWithGoogle();
-      const verifiedEmail = googleUser.email || email.trim();
-
-      if (mode === 'verify-email' && pendingUser) {
-        const verifiedUser = markLocalStudentVerified(pendingUser.uid, verifiedEmail);
-        if (verifiedUser) {
-          onAuthenticated({ ...verifiedUser, authProvider: 'google' });
-        }
+      if (!googleUser.emailVerified) {
+        setEmail(googleUser.email);
+        setVerifyNotice(
+          `Please verify ${googleUser.email || 'your email'} before entering the dashboard.`
+        );
+        setMode('verify-email');
         return;
       }
-
-      const result = signUpLocalStudent({
-        username,
-        phone,
-        email: verifiedEmail,
-        password,
-        verified: true,
-        uidOverride: googleUser.uid,
-        authProvider: 'google',
-      });
-
-      if (result.error) {
-        setFormError(result.error);
-        return;
-      }
-
-      if (result.user) {
-        onAuthenticated(result.user);
-      }
+      onAuthenticated(googleUser);
     } catch (error) {
-      const msg =
-        error instanceof Error
-          ? error.message
-          : 'Google verification was cancelled or could not complete.';
-      setFormError(msg);
+      setFormError(formatFirebaseAuthError(error));
     } finally {
       setGoogleLoading(false);
     }
@@ -621,7 +697,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       ? 'Create & verify your student profile'
       : 'Confirm your email address to enter';
 
-  const targetEmail = pendingUser?.email || email.trim();
+  const targetEmail =
+    unverifiedEmail || auth.currentUser?.email || email.trim();
 
   return (
     <div className="bg-login-pastel relative min-h-screen flex flex-col overflow-x-hidden">
@@ -663,18 +740,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
 
           {/* Floating Solid Opaque White Login Card (100% opaque so character behind cannot show through) */}
           <section className="relative z-10 w-full max-w-[400px] sm:max-w-[450px] md:w-[460px] lg:w-[500px] lg:max-w-[500px] rounded-[24px] sm:rounded-[30px] bg-white opacity-100 px-5 py-5 sm:px-10 sm:py-9 shadow-[0_24px_64px_rgba(79,82,229,0.12)] ring-1 ring-slate-900/[0.04]">
-              {/* Card Header Badge + Title */}
-              <div className="flex items-center gap-2.5 sm:gap-3.5 mb-3.5 sm:mb-6">
-                <PortalHeaderBadge isEmailVerify={mode === 'verify-email'} />
-                <div className="min-w-0">
-                  <h1 className="font-display text-[19px] sm:text-[28px] font-bold tracking-tight text-[#111827] leading-tight">
-                    {headingTitle}
-                  </h1>
-                  <p className="mt-0.5 text-[11px] sm:text-sm text-[#6B7280] leading-snug">
-                    {headingSubtitle}
-                  </p>
-                </div>
+            {/* Card Header Badge + Title */}
+            <div className="flex items-center gap-2.5 sm:gap-3.5 mb-3.5 sm:mb-6">
+              <PortalHeaderBadge isEmailVerify={mode === 'verify-email'} />
+              <div className="min-w-0">
+                <h1 className="font-display text-[19px] sm:text-[28px] font-bold tracking-tight text-[#111827] leading-tight">
+                  {headingTitle}
+                </h1>
+                <p className="mt-0.5 text-[11px] sm:text-sm text-[#6B7280] leading-snug">
+                  {headingSubtitle}
+                </p>
               </div>
+            </div>
 
             {mode === 'login' ? (
               <>
@@ -687,38 +764,44 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   </div>
                 )}
 
-                <form onSubmit={handleLoginSubmit} noValidate className="space-y-2 sm:space-y-3.5">
-                  {/* Username or Email */}
+                <form
+                  onSubmit={(e) => {
+                    void handleLoginSubmit(e);
+                  }}
+                  noValidate
+                  className="space-y-2 sm:space-y-3.5"
+                >
+                  {/* Student Email */}
                   <div>
                     <label
-                      htmlFor="login-username"
+                      htmlFor="login-email"
                       className="block text-[11px] sm:text-[13px] font-semibold text-[#1F2937]"
                     >
-                      Username or Email
+                      Student Email
                     </label>
                     <div className="relative mt-1">
-                      <User
+                      <Mail
                         className="pointer-events-none absolute left-2.5 sm:left-3.5 top-1/2 h-3.5 w-3.5 sm:h-4 sm:w-4 -translate-y-1/2 text-[#9CA3AF]"
                         aria-hidden="true"
                       />
                       <input
-                        id="login-username"
-                        type="text"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
-                        placeholder="alex or alex@campus.edu"
-                        autoComplete="username"
-                        aria-invalid={Boolean(errors.username)}
+                        id="login-email"
+                        type="email"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="student@campus.edu"
+                        autoComplete="email"
+                        aria-invalid={Boolean(errors.email)}
                         className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-2.5 sm:pr-3.5 text-xs sm:text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
-                          errors.username
+                          errors.email
                             ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
                             : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
                         }`}
                       />
                     </div>
-                    {errors.username && (
+                    {errors.email && (
                       <p role="alert" className="mt-1 text-[11px] sm:text-xs font-medium text-red-600">
-                        {errors.username}
+                        {errors.email}
                       </p>
                     )}
                   </div>
@@ -800,54 +883,90 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
 
                     <button
                       type="button"
-                      onClick={() => setShowHelpPanel((prev) => !prev)}
+                      onClick={handleForgotPasswordToggle}
+                      aria-expanded={showForgotPanel}
                       className="min-h-[26px] sm:min-h-[32px] font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1 whitespace-nowrap transition-colors"
                     >
                       Forgot password?
                     </button>
                   </div>
 
-                  {showHelpPanel && (
-                    <div className="rounded-xl border border-[#DDE0FF] bg-[#F5F6FF] p-2.5 sm:p-3 text-[11px] sm:text-xs text-[#374151] space-y-1">
-                      <p className="leading-relaxed">
-                        Sign in with your verified student account, try the demo student below, or create a new profile.
+                  {showForgotPanel && (
+                    <div className="rounded-xl border border-[#DDE0FF] bg-[#F5F6FF] p-2.5 sm:p-3 text-[11px] sm:text-xs text-[#374151] space-y-2">
+                      <p className="font-semibold text-[#1E1B4B]">
+                        Reset your password
                       </p>
-                      <button
-                        type="button"
-                        onClick={() => switchMode('register')}
-                        className="font-semibold text-[#4346D9] hover:underline"
-                      >
-                        Register a new student account
-                      </button>
+                      <div className="flex flex-col sm:flex-row gap-1.5 sm:gap-2">
+                        <label htmlFor="reset-email" className="sr-only">
+                          Reset email address
+                        </label>
+                        <input
+                          id="reset-email"
+                          type="email"
+                          value={resetEmail}
+                          onChange={(e) => {
+                            setResetEmail(e.target.value);
+                            if (errors.resetEmail) {
+                              setErrors((prev) => ({ ...prev, resetEmail: undefined }));
+                            }
+                          }}
+                          placeholder="Enter your email address"
+                          className="h-8 sm:h-9 flex-1 rounded-lg border border-[#CBD5E1] bg-white px-2.5 text-xs text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#4F52E5] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void handleSendPasswordReset();
+                          }}
+                          disabled={resetLoading}
+                          className="h-8 sm:h-9 rounded-lg bg-[#4F52E5] px-3 text-xs font-semibold text-white hover:bg-[#4346D9] disabled:opacity-60 transition-colors shrink-0 whitespace-nowrap"
+                        >
+                          {resetLoading ? 'Sending...' : 'Send Reset Email'}
+                        </button>
+                      </div>
+                      {errors.resetEmail && (
+                        <p role="alert" className="text-[11px] font-medium text-red-600">
+                          {errors.resetEmail}
+                        </p>
+                      )}
+                      {resetNotice && (
+                        <p role="status" className="text-[11px] font-medium text-emerald-700">
+                          {resetNotice}
+                        </p>
+                      )}
                     </div>
                   )}
 
                   {/* Primary Sign In Button */}
                   <button
                     type="submit"
-                    className="mt-0.5 h-9 sm:h-11 w-full rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
+                    disabled={authLoading}
+                    className="mt-0.5 h-9 sm:h-11 w-full rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
                   >
-                    Sign In
+                    {authLoading ? 'Signing In...' : 'Sign In'}
                   </button>
                 </form>
 
-                {/* Demo Student Account Strip */}
-                <div className="mt-2.5 sm:mt-4 flex items-center justify-between gap-1.5 sm:gap-2 rounded-xl border border-[#E0E4FF] bg-[#F5F6FF] px-2.5 py-1.5 sm:px-3.5 sm:py-2.5">
-                  <div className="min-w-0 truncate text-[10px] sm:text-xs text-[#374151]">
-                    <span className="font-semibold text-[#312E81]">Demo:</span>{' '}
-                    <span className="font-mono text-[#1E1B4B]">
-                      {DEMO_STUDENT_USERNAME} / {DEMO_STUDENT_PASS}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleDemoQuickLogin}
-                    className="inline-flex items-center gap-1 rounded-lg bg-white px-2 sm:px-2.5 py-1 text-[10px] sm:text-xs font-semibold text-[#4346D9] border border-[#D4D8FF] shadow-2xs hover:bg-[#ECEEFF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors shrink-0 whitespace-nowrap"
-                  >
-                    <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    <span>Try Demo</span>
-                  </button>
+                {/* Google Sign-In */}
+                <div className="my-2.5 sm:my-3.5 flex items-center gap-2">
+                  <div className="h-px flex-1 bg-[#E5E7EB]" />
+                  <span className="text-[10px] sm:text-[11px] text-[#6B7280]">or</span>
+                  <div className="h-px flex-1 bg-[#E5E7EB]" />
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleGoogleSignIn();
+                  }}
+                  disabled={googleLoading}
+                  className="flex h-9 sm:h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 transition-colors"
+                >
+                  <GoogleIcon />
+                  <span>
+                    {googleLoading ? 'Signing in with Google...' : 'Continue with Google'}
+                  </span>
+                </button>
 
                 {/* Bottom Register Now Link */}
                 <p className="mt-2.5 sm:mt-4 text-center text-[11px] sm:text-[13px] text-[#4B5563]">
@@ -872,13 +991,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   </div>
                 )}
 
-                <form onSubmit={handleRegisterSubmit} noValidate className="space-y-2 sm:space-y-2.5">
+                <form
+                  onSubmit={(e) => {
+                    void handleRegisterSubmit(e);
+                  }}
+                  noValidate
+                  className="space-y-2 sm:space-y-2.5"
+                >
                   <div>
                     <label
-                      htmlFor="reg-username"
+                      htmlFor="reg-name"
                       className="block text-[11px] sm:text-[13px] font-semibold text-[#111827]"
                     >
-                      Username
+                      Full Name
                     </label>
                     <div className="relative mt-0.5 sm:mt-1">
                       <User
@@ -886,57 +1011,23 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                         aria-hidden="true"
                       />
                       <input
-                        id="reg-username"
+                        id="reg-name"
                         type="text"
-                        value={username}
-                        onChange={(e) => setUsername(e.target.value)}
-                        placeholder="jordan.kim"
-                        autoComplete="username"
-                        aria-invalid={Boolean(errors.username)}
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder="Jordan Kim"
+                        autoComplete="name"
+                        aria-invalid={Boolean(errors.name)}
                         className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-2.5 sm:pr-3.5 text-xs sm:text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
-                          errors.username
+                          errors.name
                             ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
                             : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
                         }`}
                       />
                     </div>
-                    {errors.username && (
+                    {errors.name && (
                       <p role="alert" className="mt-1 text-[11px] sm:text-xs font-medium text-red-600">
-                        {errors.username}
-                      </p>
-                    )}
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="reg-phone"
-                      className="block text-[11px] sm:text-[13px] font-semibold text-[#111827]"
-                    >
-                      Phone number
-                    </label>
-                    <div className="relative mt-0.5 sm:mt-1">
-                      <Phone
-                        className="pointer-events-none absolute left-2.5 sm:left-3.5 top-1/2 h-3.5 w-3.5 sm:h-4 sm:w-4 -translate-y-1/2 text-[#9CA3AF]"
-                        aria-hidden="true"
-                      />
-                      <input
-                        id="reg-phone"
-                        type="tel"
-                        value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
-                        placeholder="+1 555 234 5678"
-                        autoComplete="tel"
-                        aria-invalid={Boolean(errors.phone)}
-                        className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-2.5 sm:pr-3.5 text-xs sm:text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
-                          errors.phone
-                            ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
-                            : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
-                        }`}
-                      />
-                    </div>
-                    {errors.phone && (
-                      <p role="alert" className="mt-1 text-[11px] sm:text-xs font-medium text-red-600">
-                        {errors.phone}
+                        {errors.name}
                       </p>
                     )}
                   </div>
@@ -946,7 +1037,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                       htmlFor="reg-email"
                       className="block text-[11px] sm:text-[13px] font-semibold text-[#111827]"
                     >
-                      Student email
+                      Student Email
                     </label>
                     <div className="relative mt-0.5 sm:mt-1">
                       <Mail
@@ -958,7 +1049,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                         type="email"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="student@gmail.com"
+                        placeholder="student@campus.edu"
                         autoComplete="email"
                         aria-invalid={Boolean(errors.email)}
                         className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-2.5 sm:pr-3.5 text-xs sm:text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
@@ -1038,11 +1129,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
 
                   <button
                     type="submit"
-                    className="mt-0.5 h-9 sm:h-11 w-full rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
+                    disabled={authLoading}
+                    className="mt-0.5 h-9 sm:h-11 w-full rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
                   >
-                    Continue to Email Verification
+                    {authLoading ? 'Creating Account...' : 'Continue to Email Verification'}
                   </button>
                 </form>
+
+                <div className="my-2.5 sm:my-3.5 flex items-center gap-2">
+                  <div className="h-px flex-1 bg-[#E5E7EB]" />
+                  <span className="text-[10px] sm:text-[11px] text-[#6B7280]">or</span>
+                  <div className="h-px flex-1 bg-[#E5E7EB]" />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleGoogleSignIn();
+                  }}
+                  disabled={googleLoading}
+                  className="flex h-9 sm:h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 transition-colors"
+                >
+                  <GoogleIcon />
+                  <span>
+                    {googleLoading ? 'Signing in with Google...' : 'Continue with Google'}
+                  </span>
+                </button>
 
                 <p className="mt-2.5 sm:mt-4 text-center text-[11px] sm:text-[13px] text-[#4B5563]">
                   Already have an account?{' '}
@@ -1056,11 +1168,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                 </p>
               </>
             ) : (
-              /* Clean Link-Based Email Verification Screen (No OTP Codes) */
+              /* Real Firebase Link-Based Email Verification Screen */
               <>
                 <button
                   type="button"
-                  onClick={() => switchMode('login')}
+                  onClick={() => {
+                    void handleBackFromVerification();
+                  }}
                   className="inline-flex min-h-[28px] items-center gap-1.5 text-[11px] sm:text-xs font-medium text-[#6B7280] hover:text-[#111827] transition-colors"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1088,16 +1202,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                   </div>
 
                   <p className="text-xs sm:text-sm font-semibold text-[#111827] break-all">
-                    {targetEmail}
+                    {targetEmail || 'Pending student email'}
                   </p>
 
                   <p className="text-[11px] sm:text-xs text-[#4B5563] leading-relaxed">
-                    Confirm this email belongs to you to activate your verified student account and open your dashboard.
+                    Open the verification link sent to your email address, then click Check Verification Status below to unlock your dashboard.
                   </p>
 
-                  {resendNotice && (
-                    <p className="text-[11px] font-medium text-[#4346D9]">
-                      {resendNotice}
+                  {verifyNotice && (
+                    <p role="status" className="text-[11px] font-medium text-[#4346D9]">
+                      {verifyNotice}
                     </p>
                   )}
                 </div>
@@ -1105,68 +1219,51 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                 <div className="mt-3 space-y-2">
                   <button
                     type="button"
-                    onClick={handleConfirmEmailVerification}
-                    className="flex h-9 sm:h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-sm font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] transition-colors"
+                    onClick={() => {
+                      void handleCheckVerificationStatus();
+                    }}
+                    disabled={verifyLoading}
+                    className="flex h-9 sm:h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-sm font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] disabled:opacity-60 transition-colors"
                   >
                     <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                    <span>Verify Email Address</span>
+                    <span>
+                      {verifyLoading ? 'Checking Status...' : 'Check Verification Status'}
+                    </span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={() =>
-                      setResendNotice(
-                        `Verification link refreshed for ${targetEmail || 'your email'}.`
-                      )
-                    }
-                    className="flex h-8 sm:h-9 w-full items-center justify-center rounded-xl border border-[#E2E8F0] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB] transition-colors"
+                    onClick={() => {
+                      void handleResendVerification();
+                    }}
+                    disabled={resendLoading}
+                    className="flex h-8 sm:h-9 w-full items-center justify-center rounded-xl border border-[#E2E8F0] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB] disabled:opacity-60 transition-colors"
                   >
-                    Resend verification link
+                    {resendLoading ? 'Resending Email...' : 'Resend Verification Email'}
                   </button>
                 </div>
 
-                {isOnline && (
-                  <>
-                    <div className="my-2.5 flex items-center gap-2">
-                      <div className="h-px flex-1 bg-[#E5E7EB]" />
-                      <span className="text-[10px] sm:text-[11px] text-[#6B7280]">
-                        or verify with Google
-                      </span>
-                      <div className="h-px flex-1 bg-[#E5E7EB]" />
-                    </div>
+                <div className="my-2.5 flex items-center gap-2">
+                  <div className="h-px flex-1 bg-[#E5E7EB]" />
+                  <span className="text-[10px] sm:text-[11px] text-[#6B7280]">
+                    or sign in with Google
+                  </span>
+                  <div className="h-px flex-1 bg-[#E5E7EB]" />
+                </div>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void handleGoogleVerifyEmail();
-                      }}
-                      disabled={googleLoading}
-                      className="flex h-9 sm:h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 transition-colors"
-                    >
-                      <svg className="h-3.5 w-3.5 sm:h-4 sm:w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                        <path
-                          fill="#4285F4"
-                          d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
-                        />
-                        <path
-                          fill="#34A853"
-                          d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"
-                        />
-                        <path
-                          fill="#FBBC05"
-                          d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"
-                        />
-                        <path
-                          fill="#EA4335"
-                          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
-                        />
-                      </svg>
-                      <span>
-                        {googleLoading ? 'Verifying Google account...' : 'Verify directly with Google'}
-                      </span>
-                    </button>
-                  </>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleGoogleSignIn();
+                  }}
+                  disabled={googleLoading}
+                  className="flex h-9 sm:h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 transition-colors"
+                >
+                  <GoogleIcon />
+                  <span>
+                    {googleLoading ? 'Signing in with Google...' : 'Continue with Google'}
+                  </span>
+                </button>
               </>
             )}
           </section>

@@ -7,6 +7,7 @@ import type {
   DeadlineStatus,
   Priority,
 } from '../types';
+import { validateEmailAddress } from './auth';
 
 // Validation bounds synchronized with firebase-blueprint.json
 export const SUBJECT_MAX_LENGTH = 80;
@@ -180,18 +181,14 @@ export function validateAssignmentForm(
   return errors;
 }
 
-export const USERNAME_MAX_LENGTH = 40;
-export const PHONE_MAX_LENGTH = 24;
-
 /**
- * Validates Log In (username + password) and Register (username + phone + Google email + password) forms.
+ * Validates Sign In (email + password + CAPTCHA) and Register (full name + email + password + CAPTCHA) forms.
  */
 export function validateAuthForm(
   mode: 'login' | 'signup',
   input: {
-    username: string;
-    phone?: string;
-    email?: string;
+    name?: string;
+    email: string;
     password: string;
     captcha?: string;
   },
@@ -199,42 +196,20 @@ export function validateAuthForm(
 ): AuthFormErrors {
   const errors: AuthFormErrors = {};
 
-  const trimmedUsername = input.username.trim();
-  if (!trimmedUsername) {
-    errors.username = mode === 'login' ? 'Username is required.' : 'Choose a username.';
-  } else if (trimmedUsername.length > USERNAME_MAX_LENGTH) {
-    errors.username = `Username must be ${USERNAME_MAX_LENGTH} characters or less.`;
-  } else if (mode === 'signup') {
-    if (trimmedUsername.length < 3) {
-      errors.username = 'Username must be at least 3 characters.';
-    } else if (!/^[a-zA-Z0-9._-]+$/.test(trimmedUsername)) {
-      errors.username = 'Username can only use letters, numbers, dots, underscores, or hyphens.';
+  if (mode === 'signup') {
+    const trimmedName = (input.name ?? '').trim();
+    if (!trimmedName) {
+      errors.name = 'Full name is required.';
+    } else if (trimmedName.length < 2) {
+      errors.name = 'Name must be at least 2 characters.';
+    } else if (trimmedName.length > NAME_MAX_LENGTH) {
+      errors.name = `Name must be ${NAME_MAX_LENGTH} characters or less.`;
     }
   }
 
-  if (mode === 'signup') {
-    const trimmedPhone = (input.phone ?? '').trim();
-    const digitsOnly = trimmedPhone.replace(/\D/g, '');
-    if (!trimmedPhone) {
-      errors.phone = 'Phone number is required for verification.';
-    } else if (
-      trimmedPhone.length > PHONE_MAX_LENGTH ||
-      !/^[+\d\s().-]+$/.test(trimmedPhone) ||
-      digitsOnly.length < 7 ||
-      digitsOnly.length > 15
-    ) {
-      errors.phone = 'Enter a valid phone number (7–15 digits).';
-    }
-
-    const trimmedEmail = (input.email ?? '').trim();
-    if (!trimmedEmail) {
-      errors.email = 'Google email is required for verification.';
-    } else if (
-      trimmedEmail.length > EMAIL_MAX_LENGTH ||
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)
-    ) {
-      errors.email = 'Enter a valid Google email address.';
-    }
+  const emailError = validateEmailAddress(input.email);
+  if (emailError) {
+    errors.email = emailError;
   }
 
   if (!input.password) {
