@@ -31,6 +31,7 @@ import leaningWavingImg from '../assets/images/student_leaning_waving_1797256309
 
 interface AuthScreenProps {
   unverifiedEmail?: string | null;
+  initialEmail?: string | null;
   onAuthenticated: (user: StudentUser) => void;
 }
 
@@ -391,6 +392,7 @@ const GoogleIcon: React.FC = () => (
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   unverifiedEmail,
+  initialEmail,
   onAuthenticated,
 }) => {
   const isOnline = useOnlineStatus();
@@ -401,6 +403,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [name, setName] = useState('');
   const [email, setEmail] = useState(() => {
     if (unverifiedEmail) return unverifiedEmail;
+    if (initialEmail) return initialEmail;
     try {
       return localStorage.getItem(REMEMBER_EMAIL_KEY) ?? '';
     } catch {
@@ -427,6 +430,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [captchaInput, setCaptchaInput] = useState('');
 
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
+  const [justVerifiedStudent, setJustVerifiedStudent] = useState<StudentUser | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
   const [verifyLoading, setVerifyLoading] = useState(false);
   const [resendLoading, setResendLoading] = useState(false);
@@ -438,9 +442,52 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   useEffect(() => {
     if (unverifiedEmail) {
       setEmail(unverifiedEmail);
+      setJustVerifiedStudent(null);
       setMode('verify-email');
     }
   }, [unverifiedEmail]);
+
+  useEffect(() => {
+    if (!unverifiedEmail && initialEmail) {
+      setEmail(initialEmail);
+    }
+  }, [initialEmail, unverifiedEmail]);
+
+  // Automatically check Firebase email verification status when user returns to the page
+  useEffect(() => {
+    if (mode !== 'verify-email' || justVerifiedStudent || !isOnline) {
+      return;
+    }
+
+    const checkOnReturn = async () => {
+      if (!auth.currentUser || verifyLoading) return;
+      try {
+        const status = await checkEmailVerificationStatus();
+        if (status.verified && status.student) {
+          setFormError(null);
+          setJustVerifiedStudent(status.student);
+        }
+      } catch {
+        // Tolerate transient errors on passive focus checks
+      }
+    };
+
+    const onFocus = () => {
+      void checkOnReturn();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkOnReturn();
+      }
+    };
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [mode, justVerifiedStudent, isOnline, verifyLoading]);
 
   useEffect(() => {
     if (!rememberMe) {
@@ -465,6 +512,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setShowForgotPanel(false);
     setResetNotice(null);
     setVerifyNotice(null);
+    setJustVerifiedStudent(null);
     setCaptchaChallenge(generateCaptchaText(5));
     setCaptchaInput('');
   };
@@ -602,7 +650,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setFormError(null);
     setVerifyNotice(null);
     if (!isOnline) {
-      setFormError('Checking verification status requires an active internet connection.');
+      setFormError('Checking registration status requires an active internet connection.');
       return;
     }
 
@@ -610,7 +658,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     try {
       const status = await checkEmailVerificationStatus();
       if (status.verified && status.student) {
-        onAuthenticated(status.student);
+        setJustVerifiedStudent(status.student);
         return;
       }
       if (!status.student) {
@@ -1167,6 +1215,39 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </button>
                 </p>
               </>
+            ) : justVerifiedStudent ? (
+              /* ONTIME Branded Verification Success Screen */
+              <div className="py-2 text-center transition-all duration-300">
+                <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-emerald-50 ring-1 ring-emerald-200 relative">
+                  <img
+                    src="/ontime-mascot-logo.svg"
+                    alt="ONTIME logo"
+                    className="h-11 w-11 object-contain"
+                  />
+                  <span className="absolute -bottom-1.5 -right-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500 text-white shadow ring-2 ring-white">
+                    <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                </div>
+
+                <h2 className="mt-4 font-display text-xl sm:text-2xl font-bold text-[#111827]">
+                  Email Verified Successfully!
+                </h2>
+                <p className="mt-1.5 text-xs sm:text-sm font-medium text-[#4B5563]">
+                  Your ONTIME account is ready.
+                </p>
+
+                <p className="mt-3 rounded-xl border border-[#DCE1FF] bg-[#F5F7FF] px-3 py-2 text-xs sm:text-sm font-semibold text-[#312E81] break-all">
+                  {justVerifiedStudent.email}
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => onAuthenticated(justVerifiedStudent)}
+                  className="mt-5 flex h-10 sm:h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-sm font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] transition-colors"
+                >
+                  <span>Continue to ONTIME</span>
+                </button>
+              </div>
             ) : (
               /* Real Firebase Link-Based Email Verification Screen */
               <>
@@ -1206,11 +1287,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </p>
 
                   <p className="text-[11px] sm:text-xs text-[#4B5563] leading-relaxed">
-                    Open the verification link sent to your email address, then click Check Verification Status below to unlock your dashboard.
+                    We sent a verification link to your inbox. Open the link to verify your email—we also check automatically when you return here.
                   </p>
 
                   {verifyNotice && (
-                    <p role="status" className="text-[11px] font-medium text-[#4346D9]">
+                    <p
+                      role="status"
+                      className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800"
+                    >
                       {verifyNotice}
                     </p>
                   )}
@@ -1227,7 +1311,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   >
                     <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                     <span>
-                      {verifyLoading ? 'Checking Status...' : 'Check Verification Status'}
+                      {verifyLoading ? 'Checking Status...' : 'Check Registration Status'}
                     </span>
                   </button>
 

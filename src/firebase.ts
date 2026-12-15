@@ -1,5 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import {
+  applyActionCode,
+  checkActionCode,
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
@@ -36,7 +38,12 @@ import {
   SUBJECT_MAX_LENGTH,
   TITLE_MAX_LENGTH,
 } from './utils/assignments';
-import { AUTH_EMAIL_MAX_LENGTH, toStudentUser } from './utils/auth';
+import {
+  AUTH_EMAIL_MAX_LENGTH,
+  buildVerificationActionCodeSettings,
+  formatActionCodeError,
+  toStudentUser,
+} from './utils/auth';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -115,6 +122,32 @@ export function buildStudentUser(fbUser: User): StudentUser {
 }
 
 /**
+ * Sends Firebase email verification configured with ONTIME ActionCodeSettings.
+ * Falls back to default verification email only if the current preview domain is
+ * not yet allowlisted in Firebase Console Authorized Domains.
+ */
+async function sendVerificationWithActionSettings(user: User): Promise<void> {
+  const actionCodeSettings = buildVerificationActionCodeSettings();
+  try {
+    await sendEmailVerification(user, actionCodeSettings);
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code || '')
+        : '';
+    if (
+      code === 'auth/unauthorized-continue-uri' ||
+      code === 'auth/invalid-continue-uri' ||
+      code === 'auth/missing-continue-uri'
+    ) {
+      await sendEmailVerification(user);
+      return;
+    }
+    throw error;
+  }
+}
+
+/**
  * Creates a Firebase email/password account, stores displayName, and dispatches
  * a real Firebase email verification link. Does NOT write /users/{uid} until verified.
  */
@@ -129,9 +162,10 @@ export async function registerWithEmail(input: {
 
   if (cleanName) {
     await updateProfile(credential.user, { displayName: cleanName });
+    await reload(credential.user);
   }
 
-  await sendEmailVerification(credential.user);
+  await sendVerificationWithActionSettings(credential.user);
   return buildStudentUser(credential.user);
 }
 
@@ -164,13 +198,13 @@ export async function signInWithEmail(input: {
 }
 
 /**
- * Re-sends a Firebase verification email to the currently signed-in unverified user.
+ * Re-sends a Firebase verification email with ActionCodeSettings to the current user.
  */
 export async function resendVerificationEmail(): Promise<void> {
   if (!auth.currentUser) {
     throw new Error('No active unverified session. Please sign in first.');
   }
-  await sendEmailVerification(auth.currentUser);
+  await sendVerificationWithActionSettings(auth.currentUser);
 }
 
 /**
@@ -195,6 +229,94 @@ export async function checkEmailVerificationStatus(): Promise<{
   const verifiedStudent = buildStudentUser(current);
   await ensureUserProfileDoc(verifiedStudent);
   return { verified: true, student: verifiedStudent };
+}
+
+export interface EmailActionVerificationResult {
+  status: 'verified' | 'already-verified' | 'expired' | 'invalid' | 'error';
+  email: string | null;
+  message: string;
+  student: StudentUser | null;
+}
+
+/**
+ * Processes a Firebase verification link `oobCode` via checkActionCode + applyActionCode.
+ * Never marks an account verified unless Firebase confirms it.
+ */
+export async function processEmailVerificationCode(
+  oobCode: string
+): Promise<EmailActionVerificationResult> {
+  const cleanCode = oobCode.trim();
+  if (!cleanCode) {
+    return {
+      status: 'invalid',
+      email: auth.currentUser?.email ?? null,
+      message: 'Missing verification code. Please use the link from your email.',
+      student: null,
+    };
+  }
+
+  let targetEmail: string | null = auth.currentUser?.email ?? null;
+
+  try {
+    const info = await checkActionCode(auth, cleanCode);
+    if (info.data.email) {
+      targetEmail = info.data.email;
+    }
+
+    await applyActionCode(auth, cleanCode);
+
+    if (auth.currentUser) {
+      await reload(auth.currentUser);
+      if (auth.currentUser.emailVerified) {
+        await auth.currentUser.getIdToken(true);
+        const student = buildStudentUser(auth.currentUser);
+        await ensureUserProfileDoc(student).catch(() => {
+          // Offline or transient sync tolerance; App.tsx also ensures on auth state
+        });
+        return {
+          status: 'verified',
+          email: student.email || targetEmail,
+          message: 'Your ONTIME account is ready.',
+          student,
+        };
+      }
+    }
+
+    return {
+      status: 'verified',
+      email: targetEmail,
+      message: 'Your ONTIME account is ready.',
+      student: null,
+    };
+  } catch (error) {
+    const classified = formatActionCodeError(error);
+
+    if (auth.currentUser) {
+      try {
+        await reload(auth.currentUser);
+        if (auth.currentUser.emailVerified && classified.kind === 'invalid') {
+          await auth.currentUser.getIdToken(true);
+          const student = buildStudentUser(auth.currentUser);
+          await ensureUserProfileDoc(student).catch(() => {});
+          return {
+            status: 'already-verified',
+            email: student.email || targetEmail,
+            message: 'Your email is already verified. Your ONTIME account is ready.',
+            student,
+          };
+        }
+      } catch {
+        // Fall through to standard error result
+      }
+    }
+
+    return {
+      status: classified.kind === 'expired' ? 'expired' : classified.kind === 'invalid' ? 'invalid' : 'error',
+      email: targetEmail,
+      message: classified.message,
+      student: null,
+    };
+  }
 }
 
 /**

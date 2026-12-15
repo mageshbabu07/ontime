@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildVerificationActionCodeSettings,
   canAccessDashboard,
+  formatActionCodeError,
   formatFirebaseAuthError,
+  parseEmailActionParams,
   toStudentUser,
   validateEmailAddress,
 } from './auth';
@@ -41,13 +44,54 @@ test('canAccessDashboard strictly enforces Firebase emailVerified', () => {
   assert.equal(canAccessDashboard({ emailVerified: true }), true);
 });
 
+test('buildVerificationActionCodeSettings targets /verify-email with handleCodeInApp', () => {
+  const settings = buildVerificationActionCodeSettings('https://ontime.example.app/');
+  assert.equal(settings.url, 'https://ontime.example.app/verify-email');
+  assert.equal(settings.handleCodeInApp, true);
+});
+
+test('parseEmailActionParams handles /verify-email route, query oobCode, and normal routes', () => {
+  const onVerifyPath = parseEmailActionParams(
+    '/verify-email',
+    '?mode=verifyEmail&oobCode=CODE_123'
+  );
+  assert.equal(onVerifyPath.isVerifyRoute, true);
+  assert.equal(onVerifyPath.mode, 'verifyEmail');
+  assert.equal(onVerifyPath.oobCode, 'CODE_123');
+
+  const onRootWithParams = parseEmailActionParams(
+    '/',
+    '?mode=verifyEmail&oobCode=ROOT_456'
+  );
+  assert.equal(onRootWithParams.isVerifyRoute, true);
+  assert.equal(onRootWithParams.oobCode, 'ROOT_456');
+
+  const onPasswordReset = parseEmailActionParams(
+    '/',
+    '?mode=resetPassword&oobCode=RST_789'
+  );
+  assert.equal(onPasswordReset.isVerifyRoute, false);
+
+  const onNormalHome = parseEmailActionParams('/', '');
+  assert.equal(onNormalHome.isVerifyRoute, false);
+  assert.equal(onNormalHome.oobCode, null);
+});
+
 test('validateEmailAddress validates empty, malformed, and valid emails', () => {
   assert.equal(validateEmailAddress('  '), 'Email address is required.');
   assert.equal(validateEmailAddress('not-an-email'), 'Enter a valid email address.');
   assert.equal(validateEmailAddress('student@campus.edu'), undefined);
 });
 
-test('formatFirebaseAuthError maps common Firebase error codes', () => {
+test('formatActionCodeError and formatFirebaseAuthError classify expired, invalid, and auth errors', () => {
+  const expired = formatActionCodeError({ code: 'auth/expired-action-code' });
+  assert.equal(expired.kind, 'expired');
+  assert.match(expired.message, /expired/i);
+
+  const invalid = formatActionCodeError({ code: 'auth/invalid-action-code' });
+  assert.equal(invalid.kind, 'invalid');
+  assert.match(invalid.message, /invalid or has already been used/i);
+
   assert.equal(
     formatFirebaseAuthError({ code: 'auth/invalid-credential' }),
     'Invalid email or password.'

@@ -45,7 +45,9 @@ import {
   markAssignmentNotified,
   saveLocalAssignments,
 } from './utils/storage';
+import { parseEmailActionParams } from './utils/auth';
 import { AuthScreen } from './components/AuthScreen';
+import { EmailVerificationPage } from './components/EmailVerificationPage';
 import { AssignmentCard } from './components/AssignmentCard';
 import { AssignmentFormModal } from './components/AssignmentFormModal';
 import { OverviewPerformanceSection } from './components/OverviewPerformanceSection';
@@ -79,6 +81,12 @@ export default function App() {
   const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
   const [firebaseUid, setFirebaseUid] = useState<string | null>(null);
   const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
+  const [prefillAuthEmail, setPrefillAuthEmail] = useState<string | null>(null);
+  const [emailActionParams, setEmailActionParams] = useState(() =>
+    typeof window !== 'undefined'
+      ? parseEmailActionParams(window.location.pathname, window.location.search)
+      : { isVerifyRoute: false, mode: null, oobCode: null, continueUrl: null }
+  );
 
   const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [filter, setFilter] = useState<AssignmentFilter>('all');
@@ -439,6 +447,18 @@ export default function App() {
     }
   };
 
+  const clearEmailActionRoute = () => {
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({}, '', '/');
+    }
+    setEmailActionParams({
+      isVerifyRoute: false,
+      mode: null,
+      oobCode: null,
+      continueUrl: null,
+    });
+  };
+
   if (!firebaseAuthReady) {
     return (
       <div className="bg-login-pastel min-h-screen flex items-center justify-center p-6">
@@ -456,10 +476,35 @@ export default function App() {
     );
   }
 
+  if (emailActionParams.isVerifyRoute) {
+    return (
+      <EmailVerificationPage
+        oobCode={emailActionParams.oobCode}
+        onContinue={(verifiedStudent, prefillEmail) => {
+          clearEmailActionRoute();
+          if (verifiedStudent && verifiedStudent.emailVerified) {
+            handleAuthenticated(verifiedStudent);
+            return;
+          }
+          if (auth.currentUser && auth.currentUser.emailVerified) {
+            handleAuthenticated(buildStudentUser(auth.currentUser));
+            return;
+          }
+          setPrefillAuthEmail(prefillEmail ?? null);
+        }}
+        onBackToSignIn={(prefillEmail) => {
+          clearEmailActionRoute();
+          setPrefillAuthEmail(prefillEmail ?? null);
+        }}
+      />
+    );
+  }
+
   if (!user || !user.emailVerified) {
     return (
       <AuthScreen
         unverifiedEmail={unverifiedEmail}
+        initialEmail={prefillAuthEmail}
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -491,9 +536,14 @@ export default function App() {
               <p className="font-display text-base font-bold tracking-tight text-white">
                 OnTime
               </p>
-              <p className="truncate text-[11px] text-[#9CA3AF]">
+              <p className="truncate text-xs font-medium text-[#E5E7EB]">
                 {user.name}
               </p>
+              {user.email && (
+                <p className="truncate text-[10px] text-[#9CA3AF]">
+                  {user.email}
+                </p>
+              )}
             </div>
           </button>
         </div>
