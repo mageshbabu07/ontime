@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CAPTCHA_CHARSET,
   filterAssignments,
+  generateCaptchaText,
   getDeadlineStatus,
   isDueWithin24Hours,
   sortAssignmentsByDueDate,
   validateAssignmentForm,
   validateAuthForm,
-  validateVerificationCode,
+  validateCaptchaInput,
 } from './assignments';
 import type { Assignment } from '../types';
 
@@ -127,15 +129,37 @@ test('validateAuthForm validates login (username + password) and signup (usernam
   });
   assert.deepEqual(validSignup, {});
 
-  const loginErrors = validateAuthForm('login', {
-    username: 'alex',
-    password: 'password123',
-  });
+  const loginMissingCaptcha = validateAuthForm(
+    'login',
+    {
+      username: 'alex',
+      password: 'password123',
+      captcha: 'WRONG',
+    },
+    { expectedCaptcha: 'K7M9P' }
+  );
+  assert.equal(loginMissingCaptcha.captcha, 'CAPTCHA does not match. Please try again.');
+
+  const loginErrors = validateAuthForm(
+    'login',
+    {
+      username: 'alex',
+      password: 'password123',
+      captcha: 'k7m9p',
+    },
+    { expectedCaptcha: 'K7M9P' }
+  );
   assert.deepEqual(loginErrors, {});
 
-  assert.equal(validateVerificationCode('', '482910'), 'Enter the 6-digit verification code.');
-  assert.equal(validateVerificationCode('111111', '482910'), 'Verification code does not match. Check the code shown above.');
-  assert.equal(validateVerificationCode('482910', '482910'), undefined);
+  const challenge = generateCaptchaText(5);
+  assert.equal(challenge.length, 5);
+  for (const ch of challenge) {
+    assert.equal(CAPTCHA_CHARSET.includes(ch), true);
+  }
+
+  assert.equal(validateCaptchaInput('', 'K7M9P'), 'Enter the CAPTCHA characters shown above.');
+  assert.equal(validateCaptchaInput('A1B2C', 'K7M9P'), 'CAPTCHA does not match. Please try again.');
+  assert.equal(validateCaptchaInput(' k7m9p ', 'K7M9P'), undefined);
 });
 
 test('sortAssignmentsByDueDate and filterAssignments order and filter accurately', () => {

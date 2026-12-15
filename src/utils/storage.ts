@@ -202,6 +202,7 @@ export function signUpLocalStudent(input: {
   email: string;
   password: string;
   verified?: boolean;
+  skipSessionSave?: boolean;
   uidOverride?: string;
   authProvider?: 'local' | 'google';
 }): { user?: StudentUser; error?: string } {
@@ -242,14 +243,56 @@ export function signUpLocalStudent(input: {
     verified: newRecord.verified,
     authProvider: input.authProvider ?? 'local',
   };
-  saveSession(sessionUser);
+  if (!input.skipSessionSave) {
+    saveSession(sessionUser);
+  }
   return { user: sessionUser };
+}
+
+export function markLocalStudentVerified(
+  identifier: string,
+  verifiedEmail?: string
+): StudentUser | null {
+  const users = ensureDemoStudentSeeded();
+  const normalized = identifier.trim().toLowerCase();
+  const idx = users.findIndex(
+    (u) =>
+      u.uid === identifier ||
+      u.username?.toLowerCase() === normalized ||
+      u.email.toLowerCase() === normalized
+  );
+  if (idx === -1) return null;
+
+  const target = users[idx];
+  const updatedRecord: LocalUserRecord = {
+    ...target,
+    email: verifiedEmail ? verifiedEmail.trim().toLowerCase() : target.email,
+    verified: true,
+  };
+  const nextUsers = users.map((u, i) => (i === idx ? updatedRecord : u));
+  writeJson(USERS_KEY, nextUsers);
+
+  const sessionUser: StudentUser = {
+    uid: updatedRecord.uid,
+    name: updatedRecord.name,
+    username: updatedRecord.username ?? updatedRecord.email.split('@')[0],
+    email: updatedRecord.email,
+    phone: updatedRecord.phone,
+    verified: true,
+    authProvider: 'local',
+  };
+  saveSession(sessionUser);
+  return sessionUser;
 }
 
 export function loginLocalStudent(input: {
   username: string;
   password: string;
-}): { user?: StudentUser; error?: string } {
+}): {
+  user?: StudentUser;
+  pendingVerificationUser?: StudentUser;
+  error?: string;
+} {
   const users = ensureDemoStudentSeeded();
   const normalizedIdentifier = input.username.trim().toLowerCase();
   const match = users.find(
@@ -262,7 +305,7 @@ export function loginLocalStudent(input: {
     return { error: 'Invalid username or password.' };
   }
 
-  const sessionUser: StudentUser = {
+  const studentUser: StudentUser = {
     uid: match.uid,
     name: match.name,
     username: match.username ?? match.email.split('@')[0],
@@ -271,8 +314,13 @@ export function loginLocalStudent(input: {
     verified: match.verified ?? true,
     authProvider: 'local',
   };
-  saveSession(sessionUser);
-  return { user: sessionUser };
+
+  if (match.verified === false) {
+    return { pendingVerificationUser: studentUser };
+  }
+
+  saveSession(studentUser);
+  return { user: studentUser };
 }
 
 export function getSavedSession(): StudentUser | null {

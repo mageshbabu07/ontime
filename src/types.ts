@@ -59,7 +59,7 @@ export interface AuthFormErrors {
   phone?: string;
   email?: string;
   password?: string;
-  verificationCode?: string;
+  captcha?: string;
 }
 
 export interface StudyPlanTask {

@@ -193,7 +193,9 @@ export function validateAuthForm(
     phone?: string;
     email?: string;
     password: string;
-  }
+    captcha?: string;
+  },
+  options: { expectedCaptcha?: string } = {}
 ): AuthFormErrors {
   const errors: AuthFormErrors = {};
 
@@ -241,22 +243,43 @@ export function validateAuthForm(
     errors.password = 'Password must be at least 6 characters.';
   }
 
+  if (options.expectedCaptcha !== undefined) {
+    const captchaError = validateCaptchaInput(input.captcha ?? '', options.expectedCaptcha);
+    if (captchaError) {
+      errors.captcha = captchaError;
+    }
+  }
+
   return errors;
 }
 
+export const CAPTCHA_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
 /**
- * Validates a 6-digit verification code against the generated challenge.
+ * Generates an unambiguous alphanumeric CAPTCHA challenge (excludes 0, O, 1, I).
  */
-export function validateVerificationCode(
-  enteredCode: string,
-  expectedCode: string
-): string | undefined {
-  const clean = enteredCode.trim();
-  if (!clean) {
-    return 'Enter the 6-digit verification code.';
+export function generateCaptchaText(length = 5): string {
+  let result = '';
+  for (let i = 0; i < length; i += 1) {
+    const index = Math.floor(Math.random() * CAPTCHA_CHARSET.length);
+    result += CAPTCHA_CHARSET[index];
   }
-  if (clean !== expectedCode) {
-    return 'Verification code does not match. Check the code shown above.';
+  return result;
+}
+
+/**
+ * Validates user-entered CAPTCHA text against the displayed challenge (case-insensitive).
+ */
+export function validateCaptchaInput(
+  enteredCaptcha: string,
+  expectedCaptcha: string
+): string | undefined {
+  const clean = enteredCaptcha.trim();
+  if (!clean) {
+    return 'Enter the CAPTCHA characters shown above.';
+  }
+  if (clean.toUpperCase() !== expectedCaptcha.trim().toUpperCase()) {
+    return 'CAPTCHA does not match. Please try again.';
   }
   return undefined;
 }
