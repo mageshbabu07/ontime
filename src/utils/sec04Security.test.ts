@@ -161,7 +161,7 @@ test('SEC-04: API enforces 405 Method Not Allowed, JSON 404 on unknown /api/* pa
       assert.equal(server.headersTimeout, HTTP_HEADERS_TIMEOUT_MS);
       assert.equal(server.requestTimeout, HTTP_REQUEST_TIMEOUT_MS);
       assert.equal(server.keepAliveTimeout, HTTP_KEEP_ALIVE_TIMEOUT_MS);
-      assert.ok(server.requestTimeout > 25_000);
+      assert.ok(server.requestTimeout > 75_000);
 
       // Unsupported methods on /api/gemini/* and /api/health return 405 JSON with Allow header
       const planGet = await fetch(`${baseUrl}/api/gemini/plan-week`);

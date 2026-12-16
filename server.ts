@@ -25,8 +25,8 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 
-export const GEMINI_TOTAL_TIMEOUT_MS = 25_000;
-export const GEMINI_ATTEMPT_TIMEOUT_MS = 25_000;
+export const GEMINI_TOTAL_TIMEOUT_MS = 75_000;
+export const GEMINI_ATTEMPT_TIMEOUT_MS = 75_000;
 export const GEMINI_MAX_RETRY_ATTEMPTS = 2;
 export const STUDY_PLAN_MAX_DAYS = 7;
 export const STUDY_PLAN_MAX_TASKS_PER_DAY = 2;
@@ -92,11 +92,11 @@ export function redactPotentialSecrets(input: string): string {
 }
 
 export const HTTP_HEADERS_TIMEOUT_MS = 15_000;
-export const HTTP_REQUEST_TIMEOUT_MS = 35_000;
+export const HTTP_REQUEST_TIMEOUT_MS = 85_000;
 export const HTTP_KEEP_ALIVE_TIMEOUT_MS = 5_000;
 
 /**
- * Applies bounded HTTP server timeouts above GEMINI_TOTAL_TIMEOUT_MS (25s)
+ * Applies bounded HTTP server timeouts above GEMINI_TOTAL_TIMEOUT_MS (75s)
  * to mitigate slow-loris / stalled-socket resource exhaustion.
  */
 export function configureHttpServerTimeouts(httpServer: http.Server): void {
