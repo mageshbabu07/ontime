@@ -114,6 +114,7 @@ export type PendingSyncOperation =
       isNew: boolean;
       queuedAt: string;
       failedError?: string;
+      isConflict?: boolean;
     }
   | {
       key: string;
@@ -124,6 +125,7 @@ export type PendingSyncOperation =
       updatedAt: string;
       queuedAt: string;
       failedError?: string;
+      isConflict?: boolean;
     }
   | {
       key: string;
@@ -132,6 +134,7 @@ export type PendingSyncOperation =
       assignmentId: string;
       queuedAt: string;
       failedError?: string;
+      isConflict?: boolean;
     }
   | {
       key: string;
@@ -141,6 +144,7 @@ export type PendingSyncOperation =
       isNew: boolean;
       queuedAt: string;
       failedError?: string;
+      isConflict?: boolean;
     }
   | {
       key: string;
@@ -151,6 +155,7 @@ export type PendingSyncOperation =
       updatedAt: string;
       queuedAt: string;
       failedError?: string;
+      isConflict?: boolean;
     }
   | {
       key: string;
@@ -159,6 +164,7 @@ export type PendingSyncOperation =
       todoId: string;
       queuedAt: string;
       failedError?: string;
+      isConflict?: boolean;
     }
   | {
       key: string;
@@ -171,12 +177,15 @@ export type PendingSyncOperation =
       };
       queuedAt: string;
       failedError?: string;
+      isConflict?: boolean;
     }
   | {
       key: string;
       ownerUid?: string;
       kind: 'study_plan_save';
       plan: StudyPlanResponse;
+      baseUpdatedAt?: string | null;
+      forceOverwrite?: boolean;
       queuedAt: string;
       baseServerVersion?: string | null;
       basePlanExists?: boolean;
@@ -184,6 +193,7 @@ export type PendingSyncOperation =
       expectedLegacyServerPlan?: StudyPlanResponse | null;
       conflict?: StudyPlanConflictInfo;
       failedError?: string;
+      isConflict?: boolean;
     };
 
 export interface SyncStatusState {
