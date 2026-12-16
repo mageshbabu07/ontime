@@ -10,6 +10,10 @@ import {
   areStudyPlansEqual,
   isStudyPlanConflictError,
 } from './studyPlanConcurrency';
+import {
+  getOperationOwnerUid,
+  isOperationOwnedByUid,
+} from './sessionIsolation';
 
 export function assignmentOpKey(assignmentId: string): string {
   return `assignment:${assignmentId}`;
@@ -36,6 +40,14 @@ export function enqueueSyncOperation(
   }
 
   const existing = queue[existingIdx];
+  const existingOwner = getOperationOwnerUid(existing);
+  const nextOwner = getOperationOwnerUid(nextOp);
+  // Never coalesce operations belonging to different student accounts
+  if (existingOwner && nextOwner && existingOwner !== nextOwner) {
+    return queue;
+  }
+  const mergedOwner = nextOwner ?? existingOwner ?? undefined;
+  const ownerPatch = mergedOwner ? { ownerUid: mergedOwner } : {};
   const rest = queue.filter((_, idx) => idx !== existingIdx);
 
   // Assignment coalescing
@@ -44,6 +56,7 @@ export function enqueueSyncOperation(
       ...rest,
       {
         ...nextOp,
+        ...ownerPatch,
         isNew: existing.isNew,
         failedError: undefined,
       },
@@ -55,6 +68,7 @@ export function enqueueSyncOperation(
       ...rest,
       {
         ...existing,
+        ...ownerPatch,
         assignment: {
           ...existing.assignment,
           completed: nextOp.completed,
@@ -71,11 +85,11 @@ export function enqueueSyncOperation(
       // Created and deleted offline before ever reaching Firestore -> drop cleanly
       return rest;
     }
-    return [...rest, { ...nextOp, failedError: undefined }];
+    return [...rest, { ...nextOp, ...ownerPatch, failedError: undefined }];
   }
 
   if (existing.kind === 'assignment_delete' && nextOp.kind === 'assignment_upsert') {
-    return [...rest, { ...nextOp, isNew: false, failedError: undefined }];
+    return [...rest, { ...nextOp, ...ownerPatch, isNew: false, failedError: undefined }];
   }
 
   // To-Do coalescing
@@ -84,6 +98,7 @@ export function enqueueSyncOperation(
       ...rest,
       {
         ...nextOp,
+        ...ownerPatch,
         isNew: existing.isNew,
         failedError: undefined,
       },
@@ -95,6 +110,7 @@ export function enqueueSyncOperation(
       ...rest,
       {
         ...existing,
+        ...ownerPatch,
         todo: {
           ...existing.todo,
           completed: nextOp.completed,
@@ -110,11 +126,11 @@ export function enqueueSyncOperation(
     if (existing.isNew) {
       return rest;
     }
-    return [...rest, { ...nextOp, failedError: undefined }];
+    return [...rest, { ...nextOp, ...ownerPatch, failedError: undefined }];
   }
 
   if (existing.kind === 'todo_delete' && nextOp.kind === 'todo_upsert') {
-    return [...rest, { ...nextOp, isNew: false, failedError: undefined }];
+    return [...rest, { ...nextOp, ...ownerPatch, isNew: false, failedError: undefined }];
   }
 
   // Study Plan coalescing:
@@ -133,8 +149,10 @@ export function enqueueSyncOperation(
         ...rest,
         {
           ...existing,
+          ...ownerPatch,
           conflict: {
             ...existing.conflict,
+            ...(mergedOwner ? { ownerUid: existing.conflict.ownerUid ?? mergedOwner } : {}),
             queuedLocalPlans,
           },
         },
@@ -161,6 +179,7 @@ export function enqueueSyncOperation(
       ...rest,
       {
         ...nextOp,
+        ...ownerPatch,
         baseServerVersion,
         basePlanExists,
         ...(allowLegacyTimestampOverwrite
@@ -175,7 +194,7 @@ export function enqueueSyncOperation(
   }
 
   // Default: replace older op on the same key cleanly
-  return [...rest, { ...nextOp, failedError: undefined }];
+  return [...rest, { ...nextOp, ...ownerPatch, failedError: undefined }];
 }
 
 /**
@@ -184,14 +203,17 @@ export function enqueueSyncOperation(
  */
 export function reconcileAssignmentsWithQueue(
   remoteItems: Assignment[],
-  queue: PendingSyncOperation[]
+  queue: PendingSyncOperation[],
+  activeUid?: string
 ): Assignment[] {
   const byId = new Map<string, Assignment>();
   for (const item of remoteItems) {
+    if (activeUid && item.userId && item.userId !== activeUid) continue;
     byId.set(item.id, item);
   }
 
   for (const op of queue) {
+    if (activeUid && !isOperationOwnedByUid(op, activeUid)) continue;
     if (op.kind === 'assignment_upsert') {
       byId.set(op.assignment.id, op.assignment);
     } else if (op.kind === 'assignment_toggle') {
@@ -216,14 +238,17 @@ export function reconcileAssignmentsWithQueue(
  */
 export function reconcileTodosWithQueue(
   remoteItems: TodoItem[],
-  queue: PendingSyncOperation[]
+  queue: PendingSyncOperation[],
+  activeUid?: string
 ): TodoItem[] {
   const byId = new Map<string, TodoItem>();
   for (const item of remoteItems) {
+    if (activeUid && item.userId && item.userId !== activeUid) continue;
     byId.set(item.id, item);
   }
 
   for (const op of queue) {
+    if (activeUid && !isOperationOwnedByUid(op, activeUid)) continue;
     if (op.kind === 'todo_upsert') {
       byId.set(op.todo.id, op.todo);
     } else if (op.kind === 'todo_toggle') {
@@ -267,13 +292,19 @@ export function markOperationConflict(
 ): PendingSyncOperation[] {
   return queue.map((op) => {
     if (op.key !== key || op.kind !== 'study_plan_save') return op;
+    const ownerUid = op.ownerUid ?? conflict.ownerUid;
+    if (op.ownerUid && conflict.ownerUid && op.ownerUid !== conflict.ownerUid) {
+      return op;
+    }
     const existingDrafts = op.conflict?.queuedLocalPlans ?? [];
     const nextDrafts = conflict.queuedLocalPlans ?? existingDrafts;
     return {
       ...op,
+      ...(ownerUid ? { ownerUid } : {}),
       failedError: undefined,
       conflict: {
         ...conflict,
+        ...(ownerUid ? { ownerUid } : {}),
         queuedLocalPlans: nextDrafts.length > 0 ? nextDrafts : undefined,
       },
     };
@@ -296,11 +327,15 @@ export interface StudyPlanConflictResolutionResult {
 export function resolveStudyPlanConflictInQueue(
   queue: PendingSyncOperation[],
   resolution: 'keep_local' | 'keep_latest_local' | 'keep_server',
-  resolvedAt: string
+  resolvedAt: string,
+  ownerUid?: string
 ): StudyPlanConflictResolutionResult {
   const target = queue.find(
     (op): op is Extract<PendingSyncOperation, { kind: 'study_plan_save' }> =>
-      op.key === STUDY_PLAN_OP_KEY && op.kind === 'study_plan_save' && Boolean(op.conflict)
+      op.key === STUDY_PLAN_OP_KEY &&
+      op.kind === 'study_plan_save' &&
+      Boolean(op.conflict) &&
+      (!ownerUid || isOperationOwnedByUid(op, ownerUid, { allowLegacyMissingOwner: true }))
   );
 
   if (!target || !target.conflict) {
@@ -315,6 +350,7 @@ export function resolveStudyPlanConflictInQueue(
   }
 
   const conflict = target.conflict;
+  const resolvedOwnerUid = ownerUid ?? target.ownerUid ?? conflict.ownerUid;
   const queuedDrafts = conflict.queuedLocalPlans ?? [];
   const rest = queue.filter((op) => op.key !== STUDY_PLAN_OP_KEY);
 
@@ -360,6 +396,7 @@ export function resolveStudyPlanConflictInQueue(
   // so no cloud edit occurring after review can be silently overwritten.
   const resolvedOp: PendingSyncOperation = {
     key: STUDY_PLAN_OP_KEY,
+    ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
     kind: 'study_plan_save',
     plan: chosenLocal,
     queuedAt: resolvedAt,

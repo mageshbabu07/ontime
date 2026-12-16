@@ -19,10 +19,16 @@ import {
   auth,
   buildStudentUser,
   ensureUserProfileDoc,
+  notifyAuthSessionChanged,
   signOutFirebase,
 } from './firebase';
 import type { ActiveTab, AssignmentFilter, StudentUser } from './types';
 import { parseEmailActionParams } from './utils/auth';
+import {
+  AUTH_BROADCAST_CHANNEL_NAME,
+  isCrossTabUidMismatch,
+  parseCrossTabAuthMessage,
+} from './utils/sessionIsolation';
 import { PlannerProvider, usePlanner } from './context/PlannerContext';
 import { AuthScreen } from './components/AuthScreen';
 import { EmailVerificationPage } from './components/EmailVerificationPage';
@@ -656,6 +662,7 @@ export default function App() {
   const [user, setUser] = useState<StudentUser | null>(null);
   const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
   const [firebaseUid, setFirebaseUid] = useState<string | null>(null);
+  const [authEpoch, setAuthEpoch] = useState(0);
   const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
   const [prefillAuthEmail, setPrefillAuthEmail] = useState<string | null>(null);
   const [emailActionParams, setEmailActionParams] = useState(() =>
@@ -663,6 +670,49 @@ export default function App() {
       ? parseEmailActionParams(window.location.pathname, window.location.search)
       : { isVerifyRoute: false, mode: null, oobCode: null, continueUrl: null }
   );
+
+  const authEpochRef = useRef(0);
+  const activeUidRef = useRef<string | null>(null);
+  const firebaseUidRef = useRef<string | null>(null);
+  const broadcastRef = useRef<BroadcastChannel | null>(null);
+
+  const broadcastAuthState = (nextUid: string | null) => {
+    try {
+      broadcastRef.current?.postMessage({
+        type: 'auth-changed',
+        uid: nextUid,
+        at: Date.now(),
+      });
+    } catch {
+      // Ignore closed/unsupported channel errors
+    }
+  };
+
+  const applySessionTransition = (
+    nextVerifiedUser: StudentUser | null,
+    nextFbUid: string | null,
+    nextUnverifiedEmail: string | null,
+    options?: { broadcast?: boolean }
+  ) => {
+    const didIdentityChange =
+      activeUidRef.current !== (nextVerifiedUser?.uid ?? null) ||
+      firebaseUidRef.current !== nextFbUid;
+    if (didIdentityChange) {
+      authEpochRef.current += 1;
+      setAuthEpoch(authEpochRef.current);
+      notifyAuthSessionChanged();
+    }
+    activeUidRef.current = nextVerifiedUser?.uid ?? null;
+    firebaseUidRef.current = nextFbUid;
+    setFirebaseUid(nextFbUid);
+    setUnverifiedEmail(nextUnverifiedEmail);
+    setUser(nextVerifiedUser);
+    setFirebaseAuthReady(true);
+
+    if (options?.broadcast && didIdentityChange) {
+      broadcastAuthState(nextVerifiedUser?.uid ?? null);
+    }
+  };
 
   // Clean up any legacy local auth/session storage keys while preserving assignment caches
   useEffect(() => {
@@ -674,20 +724,117 @@ export default function App() {
     }
   }, []);
 
+  // Cross-tab auth reconciliation via BroadcastChannel + storage event listener
+  // (keeps default Firebase persistence unchanged while immediately isolating stale tabs)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const reconcileWithActiveAuth = (reportedUid?: string | null) => {
+      const currentFbUser = auth.currentUser;
+      const currentVerifiedUid =
+        currentFbUser && currentFbUser.emailVerified ? currentFbUser.uid : null;
+      const localActiveUid = activeUidRef.current;
+
+      if (reportedUid !== undefined && isCrossTabUidMismatch(localActiveUid, reportedUid)) {
+        // Another tab reported a different auth session; immediately clear stale UI state
+        // unless Firebase Auth already reflects the newly verified user here.
+        if (currentVerifiedUid !== localActiveUid) {
+          applySessionTransition(
+            currentFbUser && currentFbUser.emailVerified
+              ? buildStudentUser(currentFbUser)
+              : null,
+            currentFbUser?.uid ?? null,
+            currentFbUser && !currentFbUser.emailVerified
+              ? currentFbUser.email || null
+              : null
+          );
+          return;
+        }
+        // Clear local state if another tab signed out or switched away while SDK sync catches up
+        applySessionTransition(null, null, null);
+        return;
+      }
+
+      if (localActiveUid !== currentVerifiedUid) {
+        applySessionTransition(
+          currentFbUser && currentFbUser.emailVerified
+            ? buildStudentUser(currentFbUser)
+            : null,
+          currentFbUser?.uid ?? null,
+          currentFbUser && !currentFbUser.emailVerified
+            ? currentFbUser.email || null
+            : null
+        );
+      }
+    };
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL_NAME);
+        broadcastRef.current = channel;
+        channel.onmessage = (event) => {
+          const msg = parseCrossTabAuthMessage(event.data);
+          if (!msg) return;
+          reconcileWithActiveAuth(msg.uid);
+        };
+      } catch {
+        channel = null;
+        broadcastRef.current = null;
+      }
+    }
+
+    const handleStorageEvent = () => {
+      reconcileWithActiveAuth();
+    };
+    window.addEventListener('storage', handleStorageEvent);
+
+    return () => {
+      window.removeEventListener('storage', handleStorageEvent);
+      if (channel) {
+        try {
+          channel.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+      if (broadcastRef.current === channel) {
+        broadcastRef.current = null;
+      }
+    };
+  }, []);
+
   // Firebase Auth is the single source of truth for session state, refresh, login, logout, and verification
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
       if (!fbUser) {
+        authEpochRef.current += 1;
+        setAuthEpoch(authEpochRef.current);
+        notifyAuthSessionChanged();
+        const hadUser = activeUidRef.current !== null;
+        activeUidRef.current = null;
+        firebaseUidRef.current = null;
         setFirebaseUid(null);
         setUser(null);
         setUnverifiedEmail(null);
         setFirebaseAuthReady(true);
+        if (hadUser) {
+          broadcastAuthState(null);
+        }
         return;
       }
 
-      setFirebaseUid(fbUser.uid);
-
+      const prevUid = activeUidRef.current;
       if (!fbUser.emailVerified) {
+        if (prevUid !== null) {
+          authEpochRef.current += 1;
+          setAuthEpoch(authEpochRef.current);
+          notifyAuthSessionChanged();
+          broadcastAuthState(null);
+        }
+        activeUidRef.current = null;
+        firebaseUidRef.current = fbUser.uid;
+        setFirebaseUid(fbUser.uid);
         setUser(null);
         setUnverifiedEmail(fbUser.email || null);
         setFirebaseAuthReady(true);
@@ -695,10 +842,28 @@ export default function App() {
       }
 
       const verifiedUser = buildStudentUser(fbUser);
+      const didSwitch = prevUid !== verifiedUser.uid;
+      if (didSwitch) {
+        authEpochRef.current += 1;
+        setAuthEpoch(authEpochRef.current);
+        notifyAuthSessionChanged();
+      }
+      activeUidRef.current = verifiedUser.uid;
+      firebaseUidRef.current = fbUser.uid;
+      setFirebaseUid(fbUser.uid);
       setUnverifiedEmail(null);
       setUser(verifiedUser);
       setFirebaseAuthReady(true);
+      if (didSwitch) {
+        broadcastAuthState(verifiedUser.uid);
+      }
+
+      const ensureUid = verifiedUser.uid;
+      const ensureEpoch = authEpochRef.current;
       void ensureUserProfileDoc(verifiedUser).catch(() => {
+        if (authEpochRef.current !== ensureEpoch || activeUidRef.current !== ensureUid) {
+          return;
+        }
         // Offline or transient sync failure is tolerated locally
       });
     });
@@ -707,24 +872,53 @@ export default function App() {
   }, []);
 
   const handleAuthenticated = (authedUser: StudentUser) => {
+    // Reject stale async login/verification callbacks if Firebase Auth already moved elsewhere
+    const current = auth.currentUser;
+    if (current && current.uid !== authedUser.uid) {
+      return;
+    }
     if (!authedUser.emailVerified) {
       setUnverifiedEmail(authedUser.email || null);
       return;
     }
+    if (current && !current.emailVerified) {
+      setUnverifiedEmail(current.email || authedUser.email || null);
+      return;
+    }
+    const didSwitch = activeUidRef.current !== authedUser.uid;
+    if (didSwitch) {
+      authEpochRef.current += 1;
+      setAuthEpoch(authEpochRef.current);
+      notifyAuthSessionChanged();
+    }
+    activeUidRef.current = authedUser.uid;
+    firebaseUidRef.current = authedUser.uid;
     setUnverifiedEmail(null);
     setFirebaseUid(authedUser.uid);
     setUser(authedUser);
+    if (didSwitch) {
+      broadcastAuthState(authedUser.uid);
+    }
   };
 
   const handleLogout = async () => {
+    // Immediately bump epoch & clear private UI state before awaiting Firebase signOut
+    authEpochRef.current += 1;
+    const logoutEpoch = authEpochRef.current;
+    setAuthEpoch(logoutEpoch);
+    notifyAuthSessionChanged();
+    activeUidRef.current = null;
+    firebaseUidRef.current = null;
+    setUser(null);
+    setUnverifiedEmail(null);
+    setFirebaseUid(null);
+    broadcastAuthState(null);
+
     try {
       await signOutFirebase();
     } catch {
       // Ignore offline signOut errors
     }
-    setUser(null);
-    setUnverifiedEmail(null);
-    setFirebaseUid(null);
   };
 
   const clearEmailActionRoute = () => {
@@ -792,6 +986,7 @@ export default function App() {
 
   return (
     <PlannerProvider
+      key={`${user.uid}:${authEpoch}`}
       user={user}
       firebaseAuthReady={firebaseAuthReady}
       firebaseUid={firebaseUid}

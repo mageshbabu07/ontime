@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CalendarDays, Loader2, Sparkles, WifiOff } from 'lucide-react';
 import type { StudyPlanResponse } from '../types';
-import { fetchWithFirebaseAuth } from '../firebase';
+import { auth, fetchWithFirebaseAuth } from '../firebase';
 import {
   STUDY_PLAN_MAX_DAYS,
   STUDY_PLAN_MAX_TASKS_PER_DAY,
@@ -109,13 +109,39 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
   compact = false,
 }) => {
   const { user, pendingAssignments, studyPlan: plan, saveStudyPlan, syncStatus } = usePlanner();
+  const userId = user?.uid ?? null;
   const studentName = user?.name ?? 'Student';
   const isOnline = useOnlineStatus();
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const activeUidRef = useRef<string | null>(userId);
+  const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    activeUidRef.current = userId;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    requestIdRef.current += 1;
+    setLoading(false);
+    setErrorMsg(null);
+  }, [userId]);
+
+  useEffect(() => {
+    return () => {
+      activeUidRef.current = null;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleGeneratePlan = async () => {
     setErrorMsg(null);
+    if (!userId) return;
 
     if (!isOnline) {
       setErrorMsg(
@@ -131,10 +157,24 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
       return;
     }
 
+    const originUid = userId;
+    const originReqId = (requestIdRef.current += 1);
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const isStillCurrent = () =>
+      !controller.signal.aborted &&
+      requestIdRef.current === originReqId &&
+      activeUidRef.current === originUid &&
+      auth.currentUser?.uid === originUid;
+
     setLoading(true);
     try {
       const response = await fetchWithFirebaseAuth('/api/gemini/plan-week', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           studentName,
@@ -149,9 +189,13 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
         }),
       });
 
+      if (!isStillCurrent()) return;
       const validatedPlan = await parseStudyPlanApiResponse(response);
+      if (!isStillCurrent()) return;
       saveStudyPlan(validatedPlan);
     } catch (error) {
+      if (!isStillCurrent()) return;
+      if (error instanceof Error && error.name === 'AbortError') return;
       const msg = error instanceof Error ? error.message : '';
       const isNetworkFailure =
         !navigator.onLine ||
@@ -166,7 +210,12 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
         setErrorMsg(msg || 'Unable to generate study plan.');
       }
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (requestIdRef.current === originReqId && activeUidRef.current === originUid) {
+        setLoading(false);
+      }
     }
   };
 

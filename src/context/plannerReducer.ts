@@ -40,6 +40,7 @@ export interface PomodoroState {
 }
 
 export interface PlannerState {
+  activeUid: string | null;
   assignments: Assignment[];
   todos: TodoItem[];
   studyPlan: StudyPlanResponse | null;
@@ -68,6 +69,7 @@ export function createInitialPlannerState(
   initialPermission: NotificationPermission | 'unsupported' = 'unsupported'
 ): PlannerState {
   return {
+    activeUid: null,
     assignments: [],
     todos: [],
     studyPlan: null,
@@ -97,6 +99,7 @@ export function createInitialPlannerState(
 export type PlannerAction =
   | {
       type: 'HYDRATE_USER_DATA';
+      uid?: string;
       assignments: Assignment[];
       todos: TodoItem[];
       studyPlan: StudyPlanResponse | null;
@@ -118,38 +121,57 @@ export type PlannerAction =
     }
   | {
       type: 'ASSIGNMENT_SAVED';
+      expectedUid?: string;
       assignment: Assignment;
       isNew: boolean;
       queuedAt: string;
     }
   | {
       type: 'ASSIGNMENT_TOGGLED';
+      expectedUid?: string;
       assignmentId: string;
       completed: boolean;
       updatedAt: string;
       queuedAt: string;
     }
-  | { type: 'ASSIGNMENT_DELETED'; assignmentId: string; queuedAt: string }
+  | {
+      type: 'ASSIGNMENT_DELETED';
+      expectedUid?: string;
+      assignmentId: string;
+      queuedAt: string;
+    }
   | {
       type: 'ASSIGNMENTS_SAMPLES_LOADED';
+      expectedUid?: string;
       samples: Assignment[];
       queuedAt: string;
     }
-  | { type: 'REMOTE_ASSIGNMENTS_RECEIVED'; assignments: Assignment[] }
-  | { type: 'TODO_ADDED'; todo: TodoItem; queuedAt: string }
+  | {
+      type: 'REMOTE_ASSIGNMENTS_RECEIVED';
+      expectedUid?: string;
+      assignments: Assignment[];
+    }
+  | { type: 'TODO_ADDED'; expectedUid?: string; todo: TodoItem; queuedAt: string }
   | {
       type: 'TODO_TOGGLED';
+      expectedUid?: string;
       todoId: string;
       completed: boolean;
       updatedAt: string;
       queuedAt: string;
     }
-  | { type: 'TODO_DELETED'; todoId: string; queuedAt: string }
-  | { type: 'TODOS_CLEARED_COMPLETED'; queuedAt: string }
-  | { type: 'REMOTE_TODOS_RECEIVED'; todos: TodoItem[] }
-  | { type: 'STUDY_PLAN_SAVED'; plan: StudyPlanResponse; queuedAt: string }
+  | { type: 'TODO_DELETED'; expectedUid?: string; todoId: string; queuedAt: string }
+  | { type: 'TODOS_CLEARED_COMPLETED'; expectedUid?: string; queuedAt: string }
+  | { type: 'REMOTE_TODOS_RECEIVED'; expectedUid?: string; todos: TodoItem[] }
+  | {
+      type: 'STUDY_PLAN_SAVED';
+      expectedUid?: string;
+      plan: StudyPlanResponse;
+      queuedAt: string;
+    }
   | {
       type: 'REMOTE_STUDY_PLAN_RECEIVED';
+      expectedUid?: string;
       plan: StudyPlanResponse | null;
       serverVersion?: string | null;
       serverExists?: boolean;
@@ -157,6 +179,7 @@ export type PlannerAction =
     }
   | {
       type: 'STUDY_PLAN_CONFLICT_RESOLVED';
+      expectedUid?: string;
       resolution: 'keep_local' | 'keep_latest_local' | 'keep_server';
       resolvedAt: string;
     }
@@ -169,18 +192,42 @@ export type PlannerAction =
   | { type: 'POMODORO_FOCUS_ASSIGNMENT'; assignmentId: string }
   | {
       type: 'POMODORO_PHASE_COMPLETED';
+      expectedUid?: string;
       sessionDate: string;
       queuedAt: string;
       completedAssignmentTitle?: string | null;
     }
-  | { type: 'REMOTE_POMODORO_STATS_RECEIVED'; stats: PomodoroStats | null }
-  | { type: 'SYNC_STARTED' }
-  | { type: 'SYNC_FINISHED' }
-  | { type: 'SYNC_OP_SUCCEEDED'; key: string }
-  | { type: 'SYNC_OP_FAILED'; key: string; error: string }
-  | { type: 'SYNC_OP_CONFLICT'; key: string; conflict: StudyPlanConflictInfo }
-  | { type: 'SYNC_RETRY_REQUESTED' }
-  | { type: 'SET_SUBSCRIPTION_ERROR'; error: string | null };
+  | {
+      type: 'REMOTE_POMODORO_STATS_RECEIVED';
+      expectedUid?: string;
+      stats: PomodoroStats | null;
+    }
+  | { type: 'SYNC_STARTED'; expectedUid?: string }
+  | { type: 'SYNC_FINISHED'; expectedUid?: string }
+  | { type: 'SYNC_OP_SUCCEEDED'; expectedUid?: string; key: string }
+  | { type: 'SYNC_OP_FAILED'; expectedUid?: string; key: string; error: string }
+  | {
+      type: 'SYNC_OP_CONFLICT';
+      expectedUid?: string;
+      key: string;
+      conflict: StudyPlanConflictInfo;
+    }
+  | { type: 'SYNC_RETRY_REQUESTED'; expectedUid?: string }
+  | { type: 'SET_SUBSCRIPTION_ERROR'; expectedUid?: string; error: string | null };
+
+function isActionAuthorizedForState(
+  state: PlannerState,
+  expectedUid?: string
+): boolean {
+  if (expectedUid === undefined) {
+    return true;
+  }
+  return state.activeUid !== null && state.activeUid === expectedUid;
+}
+
+function ownerFieldForState(state: PlannerState): { ownerUid?: string } {
+  return state.activeUid ? { ownerUid: state.activeUid } : {};
+}
 
 function resolveSelectedAssignmentId(
   assignments: Assignment[],
@@ -199,16 +246,20 @@ export function plannerReducer(
 ): PlannerState {
   switch (action.type) {
     case 'HYDRATE_USER_DATA': {
+      const nextActiveUid = action.uid ?? null;
       const reconciledAssignments = reconcileAssignmentsWithQueue(
         action.assignments,
-        action.syncQueue
+        action.syncQueue,
+        nextActiveUid ?? undefined
       );
       const reconciledTodos = reconcileTodosWithQueue(
         action.todos,
-        action.syncQueue
+        action.syncQueue,
+        nextActiveUid ?? undefined
       );
       return {
         ...state,
+        activeUid: nextActiveUid,
         assignments: reconciledAssignments,
         todos: reconciledTodos,
         studyPlan: action.studyPlan,
@@ -279,6 +330,8 @@ export function plannerReducer(
       return { ...state, notificationPermission: action.permission };
 
     case 'ASSIGNMENT_SAVED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
+      if (state.activeUid && action.assignment.userId !== state.activeUid) return state;
       const nextAssignments = action.isNew
         ? [...state.assignments, action.assignment]
         : state.assignments.map((a) =>
@@ -286,6 +339,7 @@ export function plannerReducer(
           );
       const nextQueue = enqueueSyncOperation(state.syncQueue, {
         key: assignmentOpKey(action.assignment.id),
+        ...ownerFieldForState(state),
         kind: 'assignment_upsert',
         assignment: action.assignment,
         isNew: action.isNew,
@@ -306,6 +360,7 @@ export function plannerReducer(
     }
 
     case 'ASSIGNMENT_TOGGLED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const nextAssignments = state.assignments.map((a) =>
         a.id === action.assignmentId
           ? { ...a, completed: action.completed, updatedAt: action.updatedAt }
@@ -313,6 +368,7 @@ export function plannerReducer(
       );
       const nextQueue = enqueueSyncOperation(state.syncQueue, {
         key: assignmentOpKey(action.assignmentId),
+        ...ownerFieldForState(state),
         kind: 'assignment_toggle',
         assignmentId: action.assignmentId,
         completed: action.completed,
@@ -334,11 +390,13 @@ export function plannerReducer(
     }
 
     case 'ASSIGNMENT_DELETED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const nextAssignments = state.assignments.filter(
         (a) => a.id !== action.assignmentId
       );
       const nextQueue = enqueueSyncOperation(state.syncQueue, {
         key: assignmentOpKey(action.assignmentId),
+        ...ownerFieldForState(state),
         kind: 'assignment_delete',
         assignmentId: action.assignmentId,
         queuedAt: action.queuedAt,
@@ -358,11 +416,16 @@ export function plannerReducer(
     }
 
     case 'ASSIGNMENTS_SAMPLES_LOADED': {
-      const nextAssignments = [...state.assignments, ...action.samples];
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
+      const safeSamples = state.activeUid
+        ? action.samples.filter((s) => s.userId === state.activeUid)
+        : action.samples;
+      const nextAssignments = [...state.assignments, ...safeSamples];
       let nextQueue = state.syncQueue;
-      for (const sample of action.samples) {
+      for (const sample of safeSamples) {
         nextQueue = enqueueSyncOperation(nextQueue, {
           key: assignmentOpKey(sample.id),
+          ...ownerFieldForState(state),
           kind: 'assignment_upsert',
           assignment: sample,
           isNew: true,
@@ -384,9 +447,11 @@ export function plannerReducer(
     }
 
     case 'REMOTE_ASSIGNMENTS_RECEIVED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const reconciled = reconcileAssignmentsWithQueue(
         action.assignments,
-        state.syncQueue
+        state.syncQueue,
+        state.activeUid ?? undefined
       );
       return {
         ...state,
@@ -403,9 +468,12 @@ export function plannerReducer(
     }
 
     case 'TODO_ADDED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
+      if (state.activeUid && action.todo.userId !== state.activeUid) return state;
       const nextTodos = [action.todo, ...state.todos];
       const nextQueue = enqueueSyncOperation(state.syncQueue, {
         key: todoOpKey(action.todo.id),
+        ...ownerFieldForState(state),
         kind: 'todo_upsert',
         todo: action.todo,
         isNew: true,
@@ -419,6 +487,7 @@ export function plannerReducer(
     }
 
     case 'TODO_TOGGLED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const nextTodos = state.todos.map((t) =>
         t.id === action.todoId
           ? { ...t, completed: action.completed, updatedAt: action.updatedAt }
@@ -426,6 +495,7 @@ export function plannerReducer(
       );
       const nextQueue = enqueueSyncOperation(state.syncQueue, {
         key: todoOpKey(action.todoId),
+        ...ownerFieldForState(state),
         kind: 'todo_toggle',
         todoId: action.todoId,
         completed: action.completed,
@@ -440,9 +510,11 @@ export function plannerReducer(
     }
 
     case 'TODO_DELETED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const nextTodos = state.todos.filter((t) => t.id !== action.todoId);
       const nextQueue = enqueueSyncOperation(state.syncQueue, {
         key: todoOpKey(action.todoId),
+        ...ownerFieldForState(state),
         kind: 'todo_delete',
         todoId: action.todoId,
         queuedAt: action.queuedAt,
@@ -455,6 +527,7 @@ export function plannerReducer(
     }
 
     case 'TODOS_CLEARED_COMPLETED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const removed = state.todos.filter((t) => t.completed);
       if (removed.length === 0) return state;
       const nextTodos = state.todos.filter((t) => !t.completed);
@@ -462,6 +535,7 @@ export function plannerReducer(
       for (const item of removed) {
         nextQueue = enqueueSyncOperation(nextQueue, {
           key: todoOpKey(item.id),
+          ...ownerFieldForState(state),
           kind: 'todo_delete',
           todoId: item.id,
           queuedAt: action.queuedAt,
@@ -475,15 +549,22 @@ export function plannerReducer(
     }
 
     case 'REMOTE_TODOS_RECEIVED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       return {
         ...state,
-        todos: reconcileTodosWithQueue(action.todos, state.syncQueue),
+        todos: reconcileTodosWithQueue(
+          action.todos,
+          state.syncQueue,
+          state.activeUid ?? undefined
+        ),
       };
     }
 
     case 'STUDY_PLAN_SAVED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const nextQueue = enqueueSyncOperation(state.syncQueue, {
         key: STUDY_PLAN_OP_KEY,
+        ...ownerFieldForState(state),
         kind: 'study_plan_save',
         plan: action.plan,
         queuedAt: action.queuedAt,
@@ -498,6 +579,7 @@ export function plannerReducer(
     }
 
     case 'REMOTE_STUDY_PLAN_RECEIVED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const isAuthoritative = !action.hasPendingWrites;
       const nextServerVersion =
         isAuthoritative && action.serverVersion !== undefined
@@ -527,10 +609,12 @@ export function plannerReducer(
     }
 
     case 'STUDY_PLAN_CONFLICT_RESOLVED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const result = resolveStudyPlanConflictInQueue(
         state.syncQueue,
         action.resolution,
-        action.resolvedAt
+        action.resolvedAt,
+        state.activeUid ?? undefined
       );
       if (!result.resolved) {
         return state;
@@ -640,6 +724,7 @@ export function plannerReducer(
       };
 
     case 'POMODORO_PHASE_COMPLETED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const currentPhase = state.pomodoro.phase;
       const currentStats = state.pomodoro.stats;
       let nextStats = currentStats;
@@ -653,6 +738,7 @@ export function plannerReducer(
         };
         nextQueue = enqueueSyncOperation(state.syncQueue, {
           key: POMODORO_OP_KEY,
+          ...ownerFieldForState(state),
           kind: 'pomodoro_stats_save',
           stats: nextStats,
           queuedAt: action.queuedAt,
@@ -686,6 +772,7 @@ export function plannerReducer(
     }
 
     case 'REMOTE_POMODORO_STATS_RECEIVED': {
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       const hasPendingStats = state.syncQueue.some(
         (op) => op.key === POMODORO_OP_KEY
       );
@@ -709,40 +796,49 @@ export function plannerReducer(
     }
 
     case 'SYNC_STARTED':
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       return { ...state, isSyncing: true };
 
     case 'SYNC_FINISHED':
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       return { ...state, isSyncing: false };
 
     case 'SYNC_OP_SUCCEEDED':
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       return {
         ...state,
         syncQueue: removeOperation(state.syncQueue, action.key),
       };
 
     case 'SYNC_OP_FAILED':
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       return {
         ...state,
         syncQueue: markOperationFailed(state.syncQueue, action.key, action.error),
       };
 
     case 'SYNC_OP_CONFLICT':
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       return {
         ...state,
         syncQueue: markOperationConflict(
           state.syncQueue,
           action.key,
-          action.conflict
+          state.activeUid
+            ? { ...action.conflict, ownerUid: action.conflict.ownerUid ?? state.activeUid }
+            : action.conflict
         ),
       };
 
     case 'SYNC_RETRY_REQUESTED':
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       return {
         ...state,
         syncQueue: clearOperationErrors(state.syncQueue),
       };
 
     case 'SET_SUBSCRIPTION_ERROR':
+      if (!isActionAuthorizedForState(state, action.expectedUid)) return state;
       return { ...state, subscriptionError: action.error };
 
     default:

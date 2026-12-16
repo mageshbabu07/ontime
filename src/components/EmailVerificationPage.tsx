@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -41,6 +41,7 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
   onBackToSignIn,
 }) => {
   const isOnline = useOnlineStatus();
+  const mountedRef = useRef(true);
   const [viewState, setViewState] = useState<VerificationViewState>('verifying');
   const [verifiedEmail, setVerifiedEmail] = useState<string | null>(
     () => auth.currentUser?.email ?? null
@@ -54,6 +55,13 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
   const [resendLoading, setResendLoading] = useState(false);
   const [checkLoading, setCheckLoading] = useState(false);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const runVerification = useCallback(async () => {
     setActionError(null);
     setActionNotice(null);
@@ -61,7 +69,12 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
     if (oobCode) {
       setViewState('verifying');
       setStatusMessage('Confirming your verification link with Firebase...');
+      const originUid = auth.currentUser?.uid ?? null;
       const result = await processEmailVerificationCode(oobCode);
+      if (!mountedRef.current) return;
+      if (originUid && auth.currentUser && auth.currentUser.uid !== originUid) {
+        return;
+      }
       setVerifiedEmail(result.email ?? auth.currentUser?.email ?? null);
       setVerifiedStudent(result.student);
       setStatusMessage(result.message);
@@ -70,12 +83,14 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
     }
 
     if (auth.currentUser) {
+      const originUid = auth.currentUser.uid;
       setViewState('verifying');
       setStatusMessage('Checking your Firebase verification status...');
       try {
         const status = await checkEmailVerificationStatus();
+        if (!mountedRef.current || auth.currentUser?.uid !== originUid) return;
         setVerifiedEmail(status.student?.email ?? auth.currentUser.email ?? null);
-        if (status.verified && status.student) {
+        if (status.verified && status.student && status.student.uid === originUid) {
           setVerifiedStudent(status.student);
           setStatusMessage('Your ONTIME account is ready.');
           setViewState('verified');
@@ -86,6 +101,7 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
           setViewState('pending');
         }
       } catch (err) {
+        if (!mountedRef.current || auth.currentUser?.uid !== originUid) return;
         setStatusMessage(formatFirebaseAuthError(err));
         setViewState('error');
       }
@@ -106,11 +122,15 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
   useEffect(() => {
     if (viewState !== 'pending' || !isOnline) return;
 
+    let cancelled = false;
     const handleReturnCheck = async () => {
-      if (!auth.currentUser || checkLoading) return;
+      const current = auth.currentUser;
+      if (!current || checkLoading) return;
+      const originUid = current.uid;
       try {
         const status = await checkEmailVerificationStatus();
-        if (status.verified && status.student) {
+        if (cancelled || !mountedRef.current || auth.currentUser?.uid !== originUid) return;
+        if (status.verified && status.student && status.student.uid === originUid) {
           setVerifiedEmail(status.student.email);
           setVerifiedStudent(status.student);
           setStatusMessage('Your ONTIME account is ready.');
@@ -133,6 +153,7 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      cancelled = true;
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };
@@ -146,10 +167,13 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
       return;
     }
 
+    const originUid = auth.currentUser?.uid ?? null;
     setCheckLoading(true);
     try {
       const status = await checkEmailVerificationStatus();
-      if (status.verified && status.student) {
+      if (!mountedRef.current) return;
+      if (originUid && auth.currentUser?.uid !== originUid) return;
+      if (status.verified && status.student && (!originUid || status.student.uid === originUid)) {
         setVerifiedEmail(status.student.email);
         setVerifiedStudent(status.student);
         setStatusMessage('Your ONTIME account is ready.');
@@ -160,9 +184,12 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
         'Email is not verified yet. Please click the verification link in your inbox, then try again.'
       );
     } catch (error) {
+      if (!mountedRef.current) return;
       setActionError(formatFirebaseAuthError(error));
     } finally {
-      setCheckLoading(false);
+      if (mountedRef.current) {
+        setCheckLoading(false);
+      }
     }
   };
 

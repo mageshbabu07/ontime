@@ -459,11 +459,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    let cancelled = false;
     const checkOnReturn = async () => {
-      if (!auth.currentUser || verifyLoading) return;
+      const current = auth.currentUser;
+      if (!current || verifyLoading) return;
+      const expectedUid = current.uid;
       try {
         const status = await checkEmailVerificationStatus();
-        if (status.verified && status.student) {
+        if (cancelled || auth.currentUser?.uid !== expectedUid) return;
+        if (status.verified && status.student && status.student.uid === expectedUid) {
           setFormError(null);
           setJustVerifiedStudent(status.student);
         }
@@ -484,6 +488,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      cancelled = true;
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };

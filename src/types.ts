@@ -95,6 +95,7 @@ export type StudyPlanConflictReason =
   | 'invalid-server-timestamp';
 
 export interface StudyPlanConflictInfo {
+  ownerUid?: string;
   reason: StudyPlanConflictReason;
   message: string;
   detectedAt: string;
@@ -107,6 +108,7 @@ export interface StudyPlanConflictInfo {
 export type PendingSyncOperation =
   | {
       key: string;
+      ownerUid?: string;
       kind: 'assignment_upsert';
       assignment: Assignment;
       isNew: boolean;
@@ -115,6 +117,7 @@ export type PendingSyncOperation =
     }
   | {
       key: string;
+      ownerUid?: string;
       kind: 'assignment_toggle';
       assignmentId: string;
       completed: boolean;
@@ -124,6 +127,7 @@ export type PendingSyncOperation =
     }
   | {
       key: string;
+      ownerUid?: string;
       kind: 'assignment_delete';
       assignmentId: string;
       queuedAt: string;
@@ -131,6 +135,7 @@ export type PendingSyncOperation =
     }
   | {
       key: string;
+      ownerUid?: string;
       kind: 'todo_upsert';
       todo: TodoItem;
       isNew: boolean;
@@ -139,6 +144,7 @@ export type PendingSyncOperation =
     }
   | {
       key: string;
+      ownerUid?: string;
       kind: 'todo_toggle';
       todoId: string;
       completed: boolean;
@@ -148,6 +154,7 @@ export type PendingSyncOperation =
     }
   | {
       key: string;
+      ownerUid?: string;
       kind: 'todo_delete';
       todoId: string;
       queuedAt: string;
@@ -155,6 +162,7 @@ export type PendingSyncOperation =
     }
   | {
       key: string;
+      ownerUid?: string;
       kind: 'pomodoro_stats_save';
       stats: {
         completedSessions: number;
@@ -166,6 +174,7 @@ export type PendingSyncOperation =
     }
   | {
       key: string;
+      ownerUid?: string;
       kind: 'study_plan_save';
       plan: StudyPlanResponse;
       queuedAt: string;

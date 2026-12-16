@@ -104,26 +104,38 @@ export interface FirestoreErrorInfo {
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null
+  path: string | null,
+  expectedUserId?: string
 ): never {
   const code =
     typeof error === 'object' && error !== null && 'code' in error
       ? String((error as { code?: unknown }).code || '')
       : '';
+  const current = auth.currentUser;
+  const matchesExpected = !expectedUserId || current?.uid === expectedUserId;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
+    authInfo: matchesExpected
+      ? {
+          userId: current?.uid,
+          email: current?.email,
+          emailVerified: current?.emailVerified,
+          isAnonymous: current?.isAnonymous,
+          tenantId: current?.tenantId,
+          providerInfo:
+            current?.providerData?.map((provider) => ({
+              providerId: provider.providerId,
+              email: provider.email,
+            })) || [],
+        }
+      : {
+          userId: expectedUserId,
+          email: null,
+          emailVerified: null,
+          isAnonymous: null,
+          tenantId: null,
+          providerInfo: [],
+        },
     operationType,
     path,
   };
@@ -149,6 +161,23 @@ void testConnection();
 
 const ensuredProfileUids = new Set<string>();
 const inFlightProfileEnsure = new Map<string, Promise<void>>();
+let authSessionEpoch = 0;
+
+/**
+ * Bumps the module-level auth session epoch whenever the active Firebase user
+ * changes or signs out, invalidating in-flight listeners, profile ensures, and
+ * authenticated request retries from previous sessions.
+ */
+export function notifyAuthSessionChanged(): number {
+  authSessionEpoch += 1;
+  ensuredProfileUids.clear();
+  inFlightProfileEnsure.clear();
+  return authSessionEpoch;
+}
+
+export function getAuthSessionEpoch(): number {
+  return authSessionEpoch;
+}
 
 export function buildStudentUser(fbUser: User): StudentUser {
   return toStudentUser(fbUser);
@@ -236,10 +265,17 @@ export async function signInWithEmail(input: {
     input.email.trim(),
     input.password
   );
+  const signedInUid = credential.user.uid;
   await reload(credential.user);
+  if (auth.currentUser?.uid !== signedInUid) {
+    throw new Error('Authentication session changed during sign-in. Please try again.');
+  }
 
   if (credential.user.emailVerified) {
     await credential.user.getIdToken(true);
+    if (auth.currentUser?.uid !== signedInUid) {
+      throw new Error('Authentication session changed during sign-in. Please try again.');
+    }
     const student = buildStudentUser(credential.user);
     await ensureUserProfileDoc(student);
     return { student, emailVerified: true };
@@ -272,14 +308,21 @@ export async function checkEmailVerificationStatus(): Promise<{
   if (!current) {
     return { verified: false, student: null };
   }
+  const targetUid = current.uid;
 
   await reload(current);
+  if (auth.currentUser?.uid !== targetUid) {
+    return { verified: false, student: null };
+  }
   if (!current.emailVerified) {
     return { verified: false, student: buildStudentUser(current) };
   }
 
   // Force token refresh so Firestore security rules observe email_verified == true
   await current.getIdToken(true);
+  if (auth.currentUser?.uid !== targetUid) {
+    return { verified: false, student: null };
+  }
   const verifiedStudent = buildStudentUser(current);
   await ensureUserProfileDoc(verifiedStudent);
   return { verified: true, student: verifiedStudent };
@@ -383,7 +426,11 @@ export async function sendPasswordReset(email: string): Promise<void> {
 export async function signInWithGoogle(): Promise<StudentUser> {
   const result = await signInWithPopup(auth, googleProvider);
   const user = result.user;
+  const targetUid = user.uid;
   await user.getIdToken(true);
+  if (auth.currentUser?.uid !== targetUid) {
+    throw new Error('Authentication session changed during sign-in. Please try again.');
+  }
   const student = buildStudentUser(user);
   if (user.emailVerified) {
     await ensureUserProfileDoc(student);
@@ -392,8 +439,7 @@ export async function signInWithGoogle(): Promise<StudentUser> {
 }
 
 export async function signOutFirebase(): Promise<void> {
-  ensuredProfileUids.clear();
-  inFlightProfileEnsure.clear();
+  notifyAuthSessionChanged();
   if (auth.currentUser) {
     await signOut(auth);
   }
@@ -402,7 +448,8 @@ export async function signOutFirebase(): Promise<void> {
 /**
  * Performs an authenticated fetch against protected ONTIME backend routes using
  * the active Firebase user's ID token (`Authorization: Bearer <token>`).
- * Refreshes the token once and retries if the server responds with HTTP 401.
+ * Refreshes the token once and retries if the server responds with HTTP 401,
+ * strictly aborting if the active Firebase user or session epoch changed.
  */
 export async function fetchWithFirebaseAuth(
   url: string,
@@ -412,9 +459,26 @@ export async function fetchWithFirebaseAuth(
   if (!currentUser) {
     throw new Error('Please sign in to use AI study features.');
   }
+  const originUid = currentUser.uid;
+  const originEpoch = authSessionEpoch;
+
+  const assertSameSession = () => {
+    if (init.signal?.aborted) {
+      const abortErr = new Error('Request cancelled.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    if (auth.currentUser?.uid !== originUid || authSessionEpoch !== originEpoch) {
+      const sessionErr = new Error('Session changed while request was in progress.');
+      sessionErr.name = 'AbortError';
+      throw sessionErr;
+    }
+  };
 
   const sendWithToken = async (forceRefresh: boolean): Promise<Response> => {
+    assertSameSession();
     const idToken = await currentUser.getIdToken(forceRefresh);
+    assertSameSession();
     const headers = new Headers(init.headers);
     headers.set('Authorization', `Bearer ${idToken}`);
     if (init.body && !headers.has('Content-Type')) {
@@ -425,6 +489,7 @@ export async function fetchWithFirebaseAuth(
 
   const firstResponse = await sendWithToken(false);
   if (firstResponse.status === 401) {
+    assertSameSession();
     return sendWithToken(true);
   }
   return firstResponse;
@@ -450,12 +515,23 @@ export async function ensureUserProfileDoc(user: StudentUser): Promise<void> {
     return existingPromise;
   }
 
+  const originEpoch = authSessionEpoch;
   const path = `users/${user.uid}`;
-  const run = (async () => {
+  const isStillActiveSession = () =>
+    authSessionEpoch === originEpoch &&
+    auth.currentUser?.uid === user.uid &&
+    Boolean(auth.currentUser?.emailVerified);
+
+  let run!: Promise<void>;
+  run = (async () => {
     try {
       await auth.currentUser?.getIdToken();
+      if (!isStillActiveSession()) return;
+
       const userRef = doc(db, 'users', user.uid);
       const existingSnap = await getDocFromServer(userRef);
+      if (!isStillActiveSession()) return;
+
       const cleanName = user.name.trim().slice(0, NAME_MAX_LENGTH) || 'Student';
       const cleanEmail = (auth.currentUser?.email || user.email || '')
         .trim()
@@ -476,11 +552,16 @@ export async function ensureUserProfileDoc(user: StudentUser): Promise<void> {
           updatedAt: serverTimestamp(),
         });
       }
-      ensuredProfileUids.add(user.uid);
+      if (isStillActiveSession()) {
+        ensuredProfileUids.add(user.uid);
+      }
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
+      if (!isStillActiveSession()) return;
+      handleFirestoreError(error, OperationType.WRITE, path, user.uid);
     } finally {
-      inFlightProfileEnsure.delete(user.uid);
+      if (inFlightProfileEnsure.get(user.uid) === run) {
+        inFlightProfileEnsure.delete(user.uid);
+      }
     }
   })();
 
@@ -511,42 +592,61 @@ export function subscribeUserAssignments(
     return () => {};
   }
 
+  const originEpoch = authSessionEpoch;
+  let active = true;
+  const isListenerCurrent = () =>
+    active &&
+    authSessionEpoch === originEpoch &&
+    auth.currentUser?.uid === userId &&
+    Boolean(auth.currentUser?.emailVerified);
+
   const q = query(
     collection(db, path),
     where('userId', '==', userId),
     limit(100)
   );
 
-  return onSnapshot(
+  const unsubscribe = onSnapshot(
     q,
     (snapshot) => {
-      const items: Assignment[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: String(data.id ?? d.id),
-          userId: String(data.userId ?? userId),
-          subject: String(data.subject ?? ''),
-          title: String(data.title ?? ''),
-          description: String(data.description ?? ''),
-          dueDate: String(data.dueDate ?? ''),
-          priority: (['low', 'medium', 'high'].includes(String(data.priority))
-            ? data.priority
-            : 'medium') as Priority,
-          completed: Boolean(data.completed),
-          createdAt: toIsoString(data.createdAt),
-          updatedAt: toIsoString(data.updatedAt),
-        };
-      });
+      if (!isListenerCurrent()) return;
+      const items: Assignment[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          const docUserId = typeof data.userId === 'string' ? data.userId : userId;
+          if (docUserId !== userId) return null;
+          return {
+            id: String(data.id ?? d.id),
+            userId: docUserId,
+            subject: String(data.subject ?? ''),
+            title: String(data.title ?? ''),
+            description: String(data.description ?? ''),
+            dueDate: String(data.dueDate ?? ''),
+            priority: (['low', 'medium', 'high'].includes(String(data.priority))
+              ? data.priority
+              : 'medium') as Priority,
+            completed: Boolean(data.completed),
+            createdAt: toIsoString(data.createdAt),
+            updatedAt: toIsoString(data.updatedAt),
+          };
+        })
+        .filter((item): item is Assignment => item !== null);
       onData(items);
     },
     (error) => {
+      if (!isListenerCurrent()) return;
       try {
-        handleFirestoreError(error, OperationType.LIST, path);
+        handleFirestoreError(error, OperationType.LIST, path, userId);
       } catch (wrapped) {
         onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
       }
     }
   );
+
+  return () => {
+    active = false;
+    unsubscribe();
+  };
 }
 
 export async function saveAssignmentToFirestore(
@@ -698,36 +798,55 @@ export function subscribeUserTodos(
     return () => {};
   }
 
+  const originEpoch = authSessionEpoch;
+  let active = true;
+  const isListenerCurrent = () =>
+    active &&
+    authSessionEpoch === originEpoch &&
+    auth.currentUser?.uid === userId &&
+    Boolean(auth.currentUser?.emailVerified);
+
   const q = query(
     collection(db, path),
     where('userId', '==', userId),
     limit(200)
   );
 
-  return onSnapshot(
+  const unsubscribe = onSnapshot(
     q,
     (snapshot) => {
-      const items: TodoItem[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: String(data.id ?? d.id),
-          userId: String(data.userId ?? userId),
-          text: String(data.text ?? ''),
-          completed: Boolean(data.completed),
-          createdAt: toIsoString(data.createdAt),
-          updatedAt: toIsoString(data.updatedAt),
-        };
-      });
+      if (!isListenerCurrent()) return;
+      const items: TodoItem[] = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          const docUserId = typeof data.userId === 'string' ? data.userId : userId;
+          if (docUserId !== userId) return null;
+          return {
+            id: String(data.id ?? d.id),
+            userId: docUserId,
+            text: String(data.text ?? ''),
+            completed: Boolean(data.completed),
+            createdAt: toIsoString(data.createdAt),
+            updatedAt: toIsoString(data.updatedAt),
+          };
+        })
+        .filter((item): item is TodoItem => item !== null);
       onData(items);
     },
     (error) => {
+      if (!isListenerCurrent()) return;
       try {
-        handleFirestoreError(error, OperationType.LIST, path);
+        handleFirestoreError(error, OperationType.LIST, path, userId);
       } catch (wrapped) {
         onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
       }
     }
   );
+
+  return () => {
+    active = false;
+    unsubscribe();
+  };
 }
 
 export async function saveTodoToFirestore(
@@ -869,16 +988,28 @@ export function subscribePomodoroStats(
     return () => {};
   }
 
+  const originEpoch = authSessionEpoch;
+  let active = true;
+  const isListenerCurrent = () =>
+    active &&
+    authSessionEpoch === originEpoch &&
+    auth.currentUser?.uid === userId &&
+    Boolean(auth.currentUser?.emailVerified);
+
   const docRef = doc(db, `users/${userId}/pomodoro`, 'stats');
 
-  return onSnapshot(
+  const unsubscribe = onSnapshot(
     docRef,
     (snapshot) => {
+      if (!isListenerCurrent()) return;
       if (!snapshot.exists()) {
         onData(null);
         return;
       }
       const data = snapshot.data();
+      if (typeof data.userId === 'string' && data.userId !== userId) {
+        return;
+      }
       onData({
         completedSessions: Math.max(0, Math.floor(Number(data.completedSessions) || 0)),
         totalFocusMinutes: Math.max(0, Math.floor(Number(data.totalFocusMinutes) || 0)),
@@ -886,13 +1017,19 @@ export function subscribePomodoroStats(
       });
     },
     (error) => {
+      if (!isListenerCurrent()) return;
       try {
-        handleFirestoreError(error, OperationType.GET, path);
+        handleFirestoreError(error, OperationType.GET, path, userId);
       } catch (wrapped) {
         onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
       }
     }
   );
+
+  return () => {
+    active = false;
+    unsubscribe();
+  };
 }
 
 export async function savePomodoroStatsToFirestore(
@@ -1046,11 +1183,20 @@ export function subscribeStudyPlan(
     return () => {};
   }
 
+  const originEpoch = authSessionEpoch;
+  let active = true;
+  const isListenerCurrent = () =>
+    active &&
+    authSessionEpoch === originEpoch &&
+    auth.currentUser?.uid === userId &&
+    Boolean(auth.currentUser?.emailVerified);
+
   const docRef = doc(db, `users/${userId}/studyPlans`, 'current');
 
-  return onSnapshot(
+  const unsubscribe = onSnapshot(
     docRef,
     (snapshot) => {
+      if (!isListenerCurrent()) return;
       const hasPendingWrites = Boolean(snapshot.metadata?.hasPendingWrites);
       if (!snapshot.exists()) {
         onData(null, {
@@ -1062,6 +1208,9 @@ export function subscribeStudyPlan(
       }
       // Preserve existing legacy plans on read without truncation
       const data = snapshot.data();
+      if (typeof data.userId === 'string' && data.userId !== userId) {
+        return;
+      }
       const extractedVersion = hasPendingWrites
         ? { token: null }
         : extractServerVersion(data.updatedAt);
@@ -1078,13 +1227,19 @@ export function subscribeStudyPlan(
       );
     },
     (error) => {
+      if (!isListenerCurrent()) return;
       try {
-        handleFirestoreError(error, OperationType.GET, path);
+        handleFirestoreError(error, OperationType.GET, path, userId);
       } catch (wrapped) {
         onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
       }
     }
   );
+
+  return () => {
+    active = false;
+    unsubscribe();
+  };
 }
 
 export interface StudyPlanSaveConcurrencyOptions {

@@ -1,9 +1,14 @@
 import type {
   Assignment,
+  ChatMessage,
   PendingSyncOperation,
   StudyPlanResponse,
   TodoItem,
 } from '../types';
+import {
+  filterOwnedAssignments,
+  filterOwnedTodos,
+} from './sessionIsolation';
 
 const ASSIGNMENTS_PREFIX = 'sat_assignments_v1_';
 const TODOS_PREFIX = 'sat_todos_v1_';
@@ -11,6 +16,7 @@ const STUDY_PLAN_PREFIX = 'sat_study_plan_v1_';
 const SYNC_QUEUE_PREFIX = 'sat_sync_queue_v1_';
 const NOTIFIED_PREFIX = 'sat_notified_v1_';
 const POMODORO_PREFIX = 'sat_pomodoro_v1_';
+const CHAT_PREFIX = 'sat_chat_v1_';
 
 function readJson<T>(key: string, fallback: T): T {
   try {
@@ -112,19 +118,25 @@ export function createSampleAssignments(userId: string, now: Date = new Date()):
 }
 
 export function loadLocalAssignments(userId: string): Assignment[] {
-  return readJson<Assignment[]>(`${ASSIGNMENTS_PREFIX}${userId}`, []);
+  if (!userId) return [];
+  const raw = readJson<Assignment[]>(`${ASSIGNMENTS_PREFIX}${userId}`, []);
+  return Array.isArray(raw) ? filterOwnedAssignments(raw, userId) : [];
 }
 
 export function saveLocalAssignments(userId: string, assignments: Assignment[]): void {
-  writeJson(`${ASSIGNMENTS_PREFIX}${userId}`, assignments);
+  if (!userId) return;
+  writeJson(`${ASSIGNMENTS_PREFIX}${userId}`, filterOwnedAssignments(assignments, userId));
 }
 
 export function loadLocalTodos(userId: string): TodoItem[] {
-  return readJson<TodoItem[]>(`${TODOS_PREFIX}${userId}`, []);
+  if (!userId) return [];
+  const raw = readJson<TodoItem[]>(`${TODOS_PREFIX}${userId}`, []);
+  return Array.isArray(raw) ? filterOwnedTodos(raw, userId) : [];
 }
 
 export function saveLocalTodos(userId: string, todos: TodoItem[]): void {
-  writeJson(`${TODOS_PREFIX}${userId}`, todos);
+  if (!userId) return;
+  writeJson(`${TODOS_PREFIX}${userId}`, filterOwnedTodos(todos, userId));
 }
 
 export function loadLocalStudyPlan(userId: string): StudyPlanResponse | null {
@@ -169,6 +181,7 @@ export function saveStudyPlanMeta(
 }
 
 export interface StoredStudyPlanConflictBackup {
+  ownerUid?: string;
   savedAt: string;
   resolution: 'keep_local' | 'keep_server';
   keptPlan: StudyPlanResponse | null;
@@ -178,18 +191,28 @@ export interface StoredStudyPlanConflictBackup {
 export function loadStudyPlanConflictBackups(
   userId: string
 ): StoredStudyPlanConflictBackup[] {
-  return readJson<StoredStudyPlanConflictBackup[]>(
+  if (!userId) return [];
+  const raw = readJson<StoredStudyPlanConflictBackup[]>(
     `${STUDY_PLAN_BACKUP_PREFIX}${userId}`,
     []
   );
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((entry) => !entry.ownerUid || entry.ownerUid === userId);
 }
 
 export function appendStudyPlanConflictBackup(
   userId: string,
   entry: StoredStudyPlanConflictBackup
 ): void {
-  const existing = loadStudyPlanConflictBackups(userId);
-  const next = [entry, ...existing].slice(0, 10);
+  if (!userId) return;
+  if (entry.ownerUid && entry.ownerUid !== userId) return;
+  const existing = readJson<StoredStudyPlanConflictBackup[]>(
+    `${STUDY_PLAN_BACKUP_PREFIX}${userId}`,
+    []
+  );
+  const safeExisting = Array.isArray(existing) ? existing : [];
+  const stamped: StoredStudyPlanConflictBackup = { ...entry, ownerUid: userId };
+  const next = [stamped, ...safeExisting].slice(0, 10);
   writeJson(`${STUDY_PLAN_BACKUP_PREFIX}${userId}`, next);
 }
 
@@ -232,6 +255,21 @@ export function savePomodoroStats(
   userId: string,
   stats: StoredPomodoroStats
 ): void {
+  if (!userId) return;
   writeJson(`${POMODORO_PREFIX}${userId}`, stats);
+}
+
+export function loadChatHistory(userId: string | null | undefined): ChatMessage[] {
+  if (!userId) return [];
+  const raw = readJson<ChatMessage[]>(`${CHAT_PREFIX}${userId}`, []);
+  return Array.isArray(raw) ? raw : [];
+}
+
+export function saveChatHistory(
+  userId: string | null | undefined,
+  messages: ChatMessage[]
+): void {
+  if (!userId) return;
+  writeJson(`${CHAT_PREFIX}${userId}`, messages);
 }
 

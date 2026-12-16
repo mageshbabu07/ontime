@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Bot, Loader2, Send, Trash2, WifiOff } from 'lucide-react';
 import type { ChatMessage } from '../types';
-import { fetchWithFirebaseAuth } from '../firebase';
+import { auth, fetchWithFirebaseAuth } from '../firebase';
+import { loadChatHistory, saveChatHistory } from '../utils/storage';
 import { usePlanner } from '../context/PlannerContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
@@ -25,46 +26,55 @@ function renderFormattedText(text: string): React.ReactNode {
   });
 }
 
-function readChatHistory(storageKey: string): ChatMessage[] {
-  try {
-    const saved = localStorage.getItem(storageKey);
-    if (saved) {
-      return JSON.parse(saved) as ChatMessage[];
-    }
-  } catch {
-    // ignore parse failures
-  }
-  return [];
-}
-
 export const StudyCoachChat: React.FC = () => {
   const { user, pendingAssignments } = usePlanner();
-  const userId = user?.uid ?? 'guest';
+  const userId = user?.uid ?? null;
   const studentName = user?.name ?? 'Student';
   const isOnline = useOnlineStatus();
-  const storageKey = `sat_chat_v1_${userId}`;
 
   const [messages, setMessages] = useState<ChatMessage[]>(() =>
-    readChatHistory(storageKey)
+    loadChatHistory(userId)
   );
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  // Track the exact UID whose messages are currently loaded in memory so an account switch
+  // can never write the previous student's transcript under the new student's storage key.
+  const loadedUidRef = useRef<string | null>(userId);
+  const activeUidRef = useRef<string | null>(userId);
+  const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
-  // Reload isolated conversation thread if userId switches
+  // Reload isolated conversation thread and cancel any pending request whenever userId switches
   useEffect(() => {
-    setMessages(readChatHistory(storageKey));
-    setErrorMsg(null);
-  }, [storageKey]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(messages));
-    } catch {
-      // ignore storage quota
+    activeUidRef.current = userId;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
     }
-  }, [messages, storageKey]);
+    requestIdRef.current += 1;
+    loadedUidRef.current = userId;
+    setMessages(loadChatHistory(userId));
+    setInput('');
+    setSending(false);
+    setErrorMsg(null);
+  }, [userId]);
+
+  useEffect(() => {
+    return () => {
+      activeUidRef.current = null;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!userId || loadedUidRef.current !== userId) return;
+    saveChatHistory(userId, messages);
+  }, [messages, userId]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -74,7 +84,7 @@ export const StudyCoachChat: React.FC = () => {
 
   const sendMessageText = async (textToSend: string) => {
     const trimmed = textToSend.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed || sending || !userId) return;
 
     setErrorMsg(null);
     if (!isOnline) {
@@ -83,6 +93,20 @@ export const StudyCoachChat: React.FC = () => {
       );
       return;
     }
+
+    const originUid = userId;
+    const originReqId = (requestIdRef.current += 1);
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const isStillCurrent = () =>
+      !controller.signal.aborted &&
+      requestIdRef.current === originReqId &&
+      activeUidRef.current === originUid &&
+      loadedUidRef.current === originUid &&
+      auth.currentUser?.uid === originUid;
 
     const userTurn: ChatMessage = {
       id: `m_${Date.now()}_u`,
@@ -99,6 +123,7 @@ export const StudyCoachChat: React.FC = () => {
     try {
       const response = await fetchWithFirebaseAuth('/api/gemini/chat', {
         method: 'POST',
+        signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           studentName,
@@ -113,6 +138,8 @@ export const StudyCoachChat: React.FC = () => {
         }),
       });
 
+      if (!isStillCurrent()) return;
+
       let data: { reply?: unknown; error?: unknown } | null = null;
       try {
         const parsed = await response.json();
@@ -122,6 +149,8 @@ export const StudyCoachChat: React.FC = () => {
       } catch {
         data = null;
       }
+
+      if (!isStillCurrent()) return;
 
       if (!response.ok) {
         const serverMsg =
@@ -150,8 +179,12 @@ export const StudyCoachChat: React.FC = () => {
             : 'Let me know what assignment you want to tackle next.',
         timestamp: new Date().toISOString(),
       };
-      setMessages((prev) => [...prev, modelTurn]);
+      if (isStillCurrent()) {
+        setMessages((prev) => [...prev, modelTurn]);
+      }
     } catch (error) {
+      if (!isStillCurrent()) return;
+      if (error instanceof Error && error.name === 'AbortError') return;
       const msg = error instanceof Error ? error.message : '';
       const isNetworkFailure =
         !navigator.onLine ||
@@ -166,7 +199,12 @@ export const StudyCoachChat: React.FC = () => {
         setErrorMsg(msg || 'Unable to send message.');
       }
     } finally {
-      setSending(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (requestIdRef.current === originReqId && activeUidRef.current === originUid) {
+        setSending(false);
+      }
     }
   };
 

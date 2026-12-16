@@ -8,6 +8,7 @@ import React, {
   useRef,
 } from 'react';
 import {
+  auth,
   deleteAssignmentFromFirestore,
   deleteTodoFromFirestore,
   isStudyPlanConflictError,
@@ -70,6 +71,11 @@ import {
   isRetryableNetworkError,
   resolveStudyPlanConflictInQueue,
 } from '../utils/syncQueue';
+import {
+  createSessionGuard,
+  filterOwnedQueue,
+  isOperationOwnedByUid,
+} from '../utils/sessionIsolation';
 import { createTodoItem, getTodoMetrics, sortTodos } from '../utils/todos';
 import {
   createInitialPlannerState,
@@ -202,24 +208,39 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     createInitialPlannerState
   );
 
-  // Track the UID that currently owns hydrated state so logout/switch never writes stale data
+  // Track active session identity & hydrated UID so logout/switch never writes or commits stale data
+  const sessionGuardRef = useRef(createSessionGuard(null));
   const hydratedUidRef = useRef<string | null>(null);
-  const syncingRef = useRef(false);
+  const quarantinedQueueRef = useRef<PendingSyncOperation[]>([]);
+  const syncRunCounterRef = useRef(0);
+  const activeSyncRunRef = useRef<{ runId: number; sessionId: number; uid: string } | null>(null);
 
   // Hydrate per-user local caches immediately on verified user login, reset on logout
   useEffect(() => {
     if (!user || !user.emailVerified) {
+      sessionGuardRef.current.transition(null);
       hydratedUidRef.current = null;
+      quarantinedQueueRef.current = [];
+      activeSyncRunRef.current = null;
       dispatch({ type: 'RESET_STATE' });
       return;
     }
 
+    sessionGuardRef.current.transition(user.uid);
     const cachedAssignments = loadLocalAssignments(user.uid);
     const cachedTodos = loadLocalTodos(user.uid);
     const cachedPlan = loadLocalStudyPlan(user.uid);
     const cachedPlanMeta = loadStudyPlanMeta(user.uid);
     const cachedPomodoro = loadPomodoroStats(user.uid);
-    let cachedQueue = loadSyncQueue(user.uid);
+    const rawQueue = loadSyncQueue(user.uid);
+
+    // Partition queue: accept legacy entries lacking ownerUid only from this user's own storage key,
+    // and preserve any foreign-UID operations untouched in quarantine without executing them.
+    const partitioned = filterOwnedQueue(rawQueue, user.uid, {
+      allowLegacyMissingOwner: true,
+    });
+    quarantinedQueueRef.current = partitioned.quarantined;
+    let cachedQueue = partitioned.owned;
 
     // Preserve any pre-existing local Pomodoro sessions for Firestore sync
     if (
@@ -228,6 +249,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     ) {
       cachedQueue = enqueueSyncOperation(cachedQueue, {
         key: POMODORO_OP_KEY,
+        ownerUid: user.uid,
         kind: 'pomodoro_stats_save',
         stats: cachedPomodoro,
         queuedAt: new Date().toISOString(),
@@ -237,6 +259,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     hydratedUidRef.current = user.uid;
     dispatch({
       type: 'HYDRATE_USER_DATA',
+      uid: user.uid,
       assignments: cachedAssignments,
       todos: cachedTodos,
       studyPlan: cachedPlan,
@@ -249,37 +272,38 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
   // Persist domain slices to per-user localStorage whenever they change for the hydrated user
   useEffect(() => {
-    if (!user || hydratedUidRef.current !== user.uid) return;
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
     saveLocalAssignments(user.uid, state.assignments);
-  }, [user, state.assignments]);
+  }, [user, state.activeUid, state.assignments]);
 
   useEffect(() => {
-    if (!user || hydratedUidRef.current !== user.uid) return;
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
     saveLocalTodos(user.uid, state.todos);
-  }, [user, state.todos]);
+  }, [user, state.activeUid, state.todos]);
 
   useEffect(() => {
-    if (!user || hydratedUidRef.current !== user.uid) return;
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
     saveLocalStudyPlan(user.uid, state.studyPlan);
-  }, [user, state.studyPlan]);
+  }, [user, state.activeUid, state.studyPlan]);
 
   useEffect(() => {
-    if (!user || hydratedUidRef.current !== user.uid) return;
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
     saveStudyPlanMeta(user.uid, {
       serverVersion: state.studyPlanServerVersion,
       serverExists: state.studyPlanServerExists,
     });
-  }, [user, state.studyPlanServerVersion, state.studyPlanServerExists]);
+  }, [user, state.activeUid, state.studyPlanServerVersion, state.studyPlanServerExists]);
 
   useEffect(() => {
-    if (!user || hydratedUidRef.current !== user.uid) return;
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
     savePomodoroStats(user.uid, state.pomodoro.stats);
-  }, [user, state.pomodoro.stats]);
+  }, [user, state.activeUid, state.pomodoro.stats]);
 
   useEffect(() => {
-    if (!user || hydratedUidRef.current !== user.uid) return;
-    saveSyncQueue(user.uid, state.syncQueue);
-  }, [user, state.syncQueue]);
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
+    // Preserve any quarantined foreign operations untouched without mixing them into active execution
+    saveSyncQueue(user.uid, [...state.syncQueue, ...quarantinedQueueRef.current]);
+  }, [user, state.activeUid, state.syncQueue]);
 
   // Attach real-time Firestore listeners for Assignments, To-Dos, Pomodoro stats, and Weekly Study Plan
   useEffect(() => {
@@ -292,41 +316,81 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       return;
     }
 
+    const listenerUid = user.uid;
+    const listenerSessionId = sessionGuardRef.current.current().sessionId;
+    let active = true;
+    const canDispatch = () =>
+      active &&
+      sessionGuardRef.current.isCurrent(listenerSessionId, listenerUid) &&
+      auth.currentUser?.uid === listenerUid;
+
     const unsubAssignments = subscribeUserAssignments(
-      user.uid,
+      listenerUid,
       (remoteItems) => {
-        dispatch({ type: 'REMOTE_ASSIGNMENTS_RECEIVED', assignments: remoteItems });
+        if (!canDispatch()) return;
+        dispatch({
+          type: 'REMOTE_ASSIGNMENTS_RECEIVED',
+          expectedUid: listenerUid,
+          assignments: remoteItems,
+        });
       },
       (err) => {
-        dispatch({ type: 'SET_SUBSCRIPTION_ERROR', error: err.message });
+        if (!canDispatch()) return;
+        dispatch({
+          type: 'SET_SUBSCRIPTION_ERROR',
+          expectedUid: listenerUid,
+          error: err.message,
+        });
       }
     );
 
     const unsubTodos = subscribeUserTodos(
-      user.uid,
+      listenerUid,
       (remoteTodos) => {
-        dispatch({ type: 'REMOTE_TODOS_RECEIVED', todos: remoteTodos });
+        if (!canDispatch()) return;
+        dispatch({
+          type: 'REMOTE_TODOS_RECEIVED',
+          expectedUid: listenerUid,
+          todos: remoteTodos,
+        });
       },
       (err) => {
-        dispatch({ type: 'SET_SUBSCRIPTION_ERROR', error: err.message });
+        if (!canDispatch()) return;
+        dispatch({
+          type: 'SET_SUBSCRIPTION_ERROR',
+          expectedUid: listenerUid,
+          error: err.message,
+        });
       }
     );
 
     const unsubPomodoro = subscribePomodoroStats(
-      user.uid,
+      listenerUid,
       (remoteStats) => {
-        dispatch({ type: 'REMOTE_POMODORO_STATS_RECEIVED', stats: remoteStats });
+        if (!canDispatch()) return;
+        dispatch({
+          type: 'REMOTE_POMODORO_STATS_RECEIVED',
+          expectedUid: listenerUid,
+          stats: remoteStats,
+        });
       },
       (err) => {
-        dispatch({ type: 'SET_SUBSCRIPTION_ERROR', error: err.message });
+        if (!canDispatch()) return;
+        dispatch({
+          type: 'SET_SUBSCRIPTION_ERROR',
+          expectedUid: listenerUid,
+          error: err.message,
+        });
       }
     );
 
     const unsubStudyPlan = subscribeStudyPlan(
-      user.uid,
+      listenerUid,
       (remotePlan, meta) => {
+        if (!canDispatch()) return;
         dispatch({
           type: 'REMOTE_STUDY_PLAN_RECEIVED',
+          expectedUid: listenerUid,
           plan: remotePlan,
           serverVersion: meta?.serverVersion,
           serverExists: meta?.serverExists,
@@ -334,11 +398,17 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
         });
       },
       (err) => {
-        dispatch({ type: 'SET_SUBSCRIPTION_ERROR', error: err.message });
+        if (!canDispatch()) return;
+        dispatch({
+          type: 'SET_SUBSCRIPTION_ERROR',
+          expectedUid: listenerUid,
+          error: err.message,
+        });
       }
     );
 
     return () => {
+      active = false;
       unsubAssignments();
       unsubTodos();
       unsubPomodoro();
@@ -349,6 +419,12 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
   // Execute a single queued Firestore write operation
   const executeSyncOperation = useCallback(
     async (uid: string, op: PendingSyncOperation) => {
+      if (!isOperationOwnedByUid(op, uid)) {
+        throw new Error('Blocked sync operation due to account ownership mismatch.');
+      }
+      if (!auth.currentUser || auth.currentUser.uid !== uid) {
+        throw new Error('Authentication mismatch: active user does not own this record.');
+      }
       switch (op.kind) {
         case 'assignment_upsert':
           await saveAssignmentToFirestore(op.assignment, op.isNew);
@@ -390,7 +466,8 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       !user ||
       !user.emailVerified ||
       !firebaseAuthReady ||
-      firebaseUid !== user.uid
+      firebaseUid !== user.uid ||
+      state.activeUid !== user.uid
     ) {
       return;
     }
@@ -400,29 +477,47 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     }
 
     const nextRunnable = state.syncQueue.find(
-      (op) => !op.failedError && !isConflictOperation(op)
+      (op) =>
+        !op.failedError &&
+        !isConflictOperation(op) &&
+        isOperationOwnedByUid(op, user.uid)
     );
-    if (!nextRunnable || syncingRef.current) {
+    if (!nextRunnable || activeSyncRunRef.current) {
       return;
     }
 
+    const runUid = user.uid;
+    const runSessionId = sessionGuardRef.current.current().sessionId;
+    const thisRunId = (syncRunCounterRef.current += 1);
     let cancelled = false;
-    syncingRef.current = true;
-    dispatch({ type: 'SYNC_STARTED' });
+    activeSyncRunRef.current = { runId: thisRunId, sessionId: runSessionId, uid: runUid };
+    const isRunCurrent = () =>
+      !cancelled &&
+      sessionGuardRef.current.isCurrent(runSessionId, runUid) &&
+      auth.currentUser?.uid === runUid;
+
+    dispatch({ type: 'SYNC_STARTED', expectedUid: runUid });
 
     void (async () => {
       try {
-        await executeSyncOperation(user.uid, nextRunnable);
-        if (!cancelled) {
-          dispatch({ type: 'SYNC_OP_SUCCEEDED', key: nextRunnable.key });
+        if (!isRunCurrent()) return;
+        await executeSyncOperation(runUid, nextRunnable);
+        if (isRunCurrent()) {
+          dispatch({
+            type: 'SYNC_OP_SUCCEEDED',
+            expectedUid: runUid,
+            key: nextRunnable.key,
+          });
         }
       } catch (error) {
-        if (!cancelled) {
+        if (isRunCurrent()) {
           if (isStudyPlanConflictError(error)) {
             dispatch({
               type: 'SYNC_OP_CONFLICT',
+              expectedUid: runUid,
               key: nextRunnable.key,
               conflict: {
+                ownerUid: runUid,
                 reason: error.reason ?? 'version-mismatch',
                 message:
                   error.message ||
@@ -438,46 +533,53 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
               error instanceof Error ? error.message : 'Cloud sync failed.';
             dispatch({
               type: 'SYNC_OP_FAILED',
+              expectedUid: runUid,
               key: nextRunnable.key,
               error: message,
             });
           }
         }
       } finally {
-        syncingRef.current = false;
-        if (!cancelled) {
-          dispatch({ type: 'SYNC_FINISHED' });
+        if (activeSyncRunRef.current?.runId === thisRunId) {
+          activeSyncRunRef.current = null;
+        }
+        if (isRunCurrent()) {
+          dispatch({ type: 'SYNC_FINISHED', expectedUid: runUid });
         }
       }
     })();
 
     return () => {
       cancelled = true;
-      syncingRef.current = false;
     };
   }, [
     user,
     firebaseAuthReady,
     firebaseUid,
+    state.activeUid,
     state.syncQueue,
     executeSyncOperation,
   ]);
 
   // Automatically resume sync queue when browser regains connectivity
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (!user || typeof window === 'undefined') return;
     const handleOnline = () => {
-      dispatch({ type: 'SYNC_RETRY_REQUESTED' });
+      const uid = user.uid;
+      if (hydratedUidRef.current !== uid || auth.currentUser?.uid !== uid) return;
+      dispatch({ type: 'SYNC_RETRY_REQUESTED', expectedUid: uid });
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, []);
+  }, [user]);
 
   // Request Notification permission when verified student signs in
   useEffect(() => {
     if (!user || typeof window === 'undefined' || !('Notification' in window)) {
       return;
     }
+    const capturedUid = user.uid;
+    const capturedSessionId = sessionGuardRef.current.current().sessionId;
     dispatch({
       type: 'SET_NOTIFICATION_PERMISSION',
       permission: Notification.permission,
@@ -485,9 +587,10 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     if (Notification.permission === 'default') {
       try {
         void Notification.requestPermission()
-          .then((perm) =>
-            dispatch({ type: 'SET_NOTIFICATION_PERMISSION', permission: perm })
-          )
+          .then((perm) => {
+            if (!sessionGuardRef.current.isCurrent(capturedSessionId, capturedUid)) return;
+            dispatch({ type: 'SET_NOTIFICATION_PERMISSION', permission: perm });
+          })
           .catch(() => {});
       } catch {
         // Ignore synchronous errors in restricted environments
@@ -497,9 +600,10 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
   // Tick every 60s and check 24h deadline reminders
   useEffect(() => {
-    if (!user) return;
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
 
     const checkReminders = () => {
+      if (hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
       const currentNow = new Date();
       dispatch({ type: 'SET_NOW', now: currentNow });
 
@@ -513,6 +617,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
       const notified = getNotifiedMap(user.uid);
       for (const item of state.assignments) {
+        if (item.userId !== user.uid) continue;
         if (isDueWithin24Hours(item, currentNow) && !notified[item.id]) {
           try {
             new Notification('Assignment due within 24 hours', {
@@ -530,7 +635,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     checkReminders();
     const intervalId = window.setInterval(checkReminders, 60_000);
     return () => window.clearInterval(intervalId);
-  }, [user, state.assignments]);
+  }, [user, state.activeUid, state.assignments]);
 
   // Centralized 1-second Pomodoro countdown (survives Dashboard <-> Focus tab switches)
   useEffect(() => {
@@ -544,6 +649,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
   // Centralized Pomodoro phase completion handler (updates Overview stats immediately)
   useEffect(() => {
     if (!state.pomodoro.isRunning || state.pomodoro.secondsLeft > 0) return;
+    if (!user || state.activeUid !== user.uid) return;
 
     const activeAssignment = state.assignments.find(
       (a) => !a.completed && a.id === state.pomodoro.selectedAssignmentId
@@ -554,6 +660,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     playCompletionChime();
     dispatch({
       type: 'POMODORO_PHASE_COMPLETED',
+      expectedUid: user.uid,
       sessionDate: nowIso.slice(0, 10),
       queuedAt: nowIso,
       completedAssignmentTitle: activeAssignment?.title ?? null,
@@ -584,6 +691,8 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       }
     }
   }, [
+    user,
+    state.activeUid,
     state.pomodoro.isRunning,
     state.pomodoro.secondsLeft,
     state.pomodoro.phase,
@@ -679,11 +788,11 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
   const saveAssignment = useCallback(
     (input: AssignmentFormInput, existingId?: string) => {
-      if (!user) return;
+      if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
       const timestamp = new Date().toISOString();
       const isNew = !existingId;
       const existing = existingId
-        ? state.assignments.find((a) => a.id === existingId)
+        ? state.assignments.find((a) => a.id === existingId && a.userId === user.uid)
         : undefined;
 
       const assignment: Assignment = existingId
@@ -714,20 +823,22 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
       dispatch({
         type: 'ASSIGNMENT_SAVED',
+        expectedUid: user.uid,
         assignment,
         isNew,
         queuedAt: timestamp,
       });
     },
-    [user, state.assignments]
+    [user, state.activeUid, state.assignments]
   );
 
   const toggleAssignmentDone = useCallback(
     (assignment: Assignment) => {
-      if (!user) return;
+      if (!user || hydratedUidRef.current !== user.uid || assignment.userId !== user.uid) return;
       const timestamp = new Date().toISOString();
       dispatch({
         type: 'ASSIGNMENT_TOGGLED',
+        expectedUid: user.uid,
         assignmentId: assignment.id,
         completed: !assignment.completed,
         updatedAt: timestamp,
@@ -739,9 +850,10 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
   const deleteAssignment = useCallback(
     (assignment: Assignment) => {
-      if (!user) return;
+      if (!user || hydratedUidRef.current !== user.uid || assignment.userId !== user.uid) return;
       dispatch({
         type: 'ASSIGNMENT_DELETED',
+        expectedUid: user.uid,
         assignmentId: assignment.id,
         queuedAt: new Date().toISOString(),
       });
@@ -750,10 +862,11 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
   );
 
   const loadSampleAssignments = useCallback(() => {
-    if (!user) return;
+    if (!user || hydratedUidRef.current !== user.uid) return;
     const samples = createSampleAssignments(user.uid);
     dispatch({
       type: 'ASSIGNMENTS_SAMPLES_LOADED',
+      expectedUid: user.uid,
       samples,
       queuedAt: new Date().toISOString(),
     });
@@ -761,11 +874,12 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
   const addTodo = useCallback(
     (text: string) => {
-      if (!user) return;
+      if (!user || hydratedUidRef.current !== user.uid) return;
       const now = new Date();
       const todo = createTodoItem(user.uid, text, now);
       dispatch({
         type: 'TODO_ADDED',
+        expectedUid: user.uid,
         todo,
         queuedAt: now.toISOString(),
       });
@@ -775,10 +889,11 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
   const toggleTodo = useCallback(
     (todo: TodoItem) => {
-      if (!user) return;
+      if (!user || hydratedUidRef.current !== user.uid || todo.userId !== user.uid) return;
       const timestamp = new Date().toISOString();
       dispatch({
         type: 'TODO_TOGGLED',
+        expectedUid: user.uid,
         todoId: todo.id,
         completed: !todo.completed,
         updatedAt: timestamp,
@@ -790,9 +905,10 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
   const deleteTodo = useCallback(
     (todoId: string) => {
-      if (!user) return;
+      if (!user || hydratedUidRef.current !== user.uid) return;
       dispatch({
         type: 'TODO_DELETED',
+        expectedUid: user.uid,
         todoId,
         queuedAt: new Date().toISOString(),
       });
@@ -801,18 +917,20 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
   );
 
   const clearCompletedTodos = useCallback(() => {
-    if (!user) return;
+    if (!user || hydratedUidRef.current !== user.uid) return;
     dispatch({
       type: 'TODOS_CLEARED_COMPLETED',
+      expectedUid: user.uid,
       queuedAt: new Date().toISOString(),
     });
   }, [user]);
 
   const saveStudyPlan = useCallback(
     (plan: StudyPlanResponse) => {
-      if (!user) return;
+      if (!user || hydratedUidRef.current !== user.uid || auth.currentUser?.uid !== user.uid) return;
       dispatch({
         type: 'STUDY_PLAN_SAVED',
+        expectedUid: user.uid,
         plan,
         queuedAt: new Date().toISOString(),
       });
@@ -822,15 +940,17 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
   const resolveStudyPlanConflict = useCallback(
     (resolution: 'keep_local' | 'keep_latest_local' | 'keep_server') => {
-      if (!user) return;
+      if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
       const resolvedAt = new Date().toISOString();
       const preview = resolveStudyPlanConflictInQueue(
         state.syncQueue,
         resolution,
-        resolvedAt
+        resolvedAt,
+        user.uid
       );
       if (preview.resolved && preview.discardedPlans.length > 0) {
         appendStudyPlanConflictBackup(user.uid, {
+          ownerUid: user.uid,
           savedAt: resolvedAt,
           resolution: resolution === 'keep_server' ? 'keep_server' : 'keep_local',
           keptPlan: preview.keptPlan,
@@ -839,11 +959,12 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       }
       dispatch({
         type: 'STUDY_PLAN_CONFLICT_RESOLVED',
+        expectedUid: user.uid,
         resolution,
         resolvedAt,
       });
     },
-    [user, state.syncQueue]
+    [user, state.activeUid, state.syncQueue]
   );
 
   const togglePomodoroRunning = useCallback(() => {
@@ -871,18 +992,22 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
   }, []);
 
   const requestNotifications = useCallback(async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (!user || typeof window === 'undefined' || !('Notification' in window)) return;
+    const capturedUid = user.uid;
+    const capturedSessionId = sessionGuardRef.current.current().sessionId;
     try {
       const perm = await Notification.requestPermission();
+      if (!sessionGuardRef.current.isCurrent(capturedSessionId, capturedUid)) return;
       dispatch({ type: 'SET_NOTIFICATION_PERMISSION', permission: perm });
     } catch {
       // Ignore browser block
     }
-  }, []);
+  }, [user]);
 
   const retrySync = useCallback(() => {
-    dispatch({ type: 'SYNC_RETRY_REQUESTED' });
-  }, []);
+    if (!user || hydratedUidRef.current !== user.uid) return;
+    dispatch({ type: 'SYNC_RETRY_REQUESTED', expectedUid: user.uid });
+  }, [user]);
 
   const value = useMemo<PlannerContextValue>(
     () => ({
