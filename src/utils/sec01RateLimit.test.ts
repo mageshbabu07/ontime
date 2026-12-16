@@ -4,6 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   BURST_WINDOW_1M_MS,
+  CAPACITY_RETRY_AFTER_SECONDS,
   CONCURRENCY_RETRY_AFTER_SECONDS,
   ROLLING_WINDOW_24H_MS,
   createGeminiRateLimiter,
@@ -751,3 +752,230 @@ test('SEC-01 (fail-closed identity): missing, malformed, or empty UID never fall
     }
   );
 });
+
+test('SEC-01 (bucket saturation regression): never evicts unexpired burst, rolling, or active buckets; fails closed for new identities', () => {
+  let nowMs = 1_700_000_000_000;
+  const limiter = createGeminiRateLimiter({
+    now: () => nowMs,
+    maxTrackedBuckets: 3,
+    chat: {
+      burstMax: 2,
+      burstWindowMs: 10_000,
+      rollingMax: 3,
+      rollingWindowMs: 120_000,
+      maxConcurrent: 1,
+    },
+  });
+
+  try {
+    // Student 1 exhausts daily (rolling) quota across two burst windows and is now idle (activeConcurrent === 0)
+    const s1r1 = limiter.acquire('chat', 'student_exhausted');
+    assert.equal(s1r1.allowed, true);
+    if (s1r1.allowed) s1r1.release();
+
+    const s1r2 = limiter.acquire('chat', 'student_exhausted');
+    assert.equal(s1r2.allowed, true);
+    if (s1r2.allowed) s1r2.release();
+
+    // Advance past burstWindowMs (10s) so burstTimestamps are empty, while rollingTimestamps remain unexpired
+    nowMs += 15_000;
+    const s1r3 = limiter.acquire('chat', 'student_exhausted');
+    assert.equal(s1r3.allowed, true);
+    if (s1r3.allowed) s1r3.release();
+
+    // Advance past burstWindowMs again so student_exhausted has ONLY unexpired rolling timestamps & activeConcurrent=0
+    nowMs += 15_000;
+    const s1Blocked = limiter.acquire('chat', 'student_exhausted');
+    assert.equal(s1Blocked.allowed, false);
+    if (!s1Blocked.allowed) {
+      assert.equal(s1Blocked.status, 429);
+      assert.equal(s1Blocked.reason, 'rolling_limit');
+    }
+
+    // Student 2 has an unexpired burst timestamp and is idle
+    nowMs += 1_000;
+    const s2r1 = limiter.acquire('chat', 'student_burst');
+    assert.equal(s2r1.allowed, true);
+    if (s2r1.allowed) s2r1.release();
+
+    // Student 3 holds an active concurrent request
+    const s3Active = limiter.acquire('chat', 'student_active');
+    assert.equal(s3Active.allowed, true);
+
+    assert.equal(limiter.getTrackedBucketCount(), 3);
+
+    // Attempt to create a 4th student's bucket -> must fail closed with 503 without evicting anyone
+    const newStudentAttempt = limiter.acquire('chat', 'student_new');
+    assert.equal(newStudentAttempt.allowed, false);
+    if (!newStudentAttempt.allowed) {
+      assert.equal(newStudentAttempt.status, 503);
+      assert.equal(newStudentAttempt.code, 'service_unavailable');
+      assert.equal(newStudentAttempt.reason, 'capacity_exceeded');
+      assert.equal(newStudentAttempt.retryAfterSeconds, CAPACITY_RETRY_AFTER_SECONDS);
+    }
+    assert.equal(limiter.getTrackedBucketCount(), 3);
+
+    // Student 1's exhausted daily quota MUST remain intact (no reset / bypass!)
+    const s1StillBlocked = limiter.acquire('chat', 'student_exhausted');
+    assert.equal(s1StillBlocked.allowed, false);
+    if (!s1StillBlocked.allowed) {
+      assert.equal(s1StillBlocked.status, 429);
+      assert.equal(s1StillBlocked.reason, 'rolling_limit');
+    }
+
+    // Student 2's unexpired burst history remains intact (2nd request allowed, 3rd hits burst limit)
+    const s2r2 = limiter.acquire('chat', 'student_burst');
+    assert.equal(s2r2.allowed, true);
+    if (s2r2.allowed) s2r2.release();
+    const s2Blocked = limiter.acquire('chat', 'student_burst');
+    assert.equal(s2Blocked.allowed, false);
+    if (!s2Blocked.allowed) {
+      assert.equal(s2Blocked.status, 429);
+      assert.equal(s2Blocked.reason, 'burst_limit');
+    }
+
+    // Student 3's active concurrency is never evicted
+    assert.equal(limiter.getActiveConcurrency('chat', 'student_active'), 1);
+    const s3Concurrent = limiter.acquire('chat', 'student_active');
+    assert.equal(s3Concurrent.allowed, false);
+    if (!s3Concurrent.allowed) {
+      assert.equal(s3Concurrent.status, 429);
+      assert.equal(s3Concurrent.reason, 'concurrency_limit');
+    }
+
+    // Advance past rollingWindowMs (120s) while student_active is STILL in-flight
+    nowMs += 130_000;
+
+    // Now student_exhausted & student_burst are fully expired & idle -> safely cleaned!
+    // student_active STILL has activeConcurrent === 1 -> MUST NOT be evicted!
+    const s4Allowed = limiter.acquire('chat', 'student_new');
+    assert.equal(s4Allowed.allowed, true);
+    if (s4Allowed.allowed) s4Allowed.release();
+    assert.equal(limiter.getActiveConcurrency('chat', 'student_active'), 1);
+
+    // Complete student_active and advance past rolling window -> cleanup reclaims it cleanly
+    if (s3Active.allowed) s3Active.release();
+    assert.equal(limiter.getActiveConcurrency('chat', 'student_active'), 0);
+    nowMs += 130_000;
+    assert.equal(limiter.cleanupExpired(), 2);
+    assert.equal(limiter.getTrackedBucketCount(), 0);
+  } finally {
+    limiter.dispose();
+  }
+});
+
+test('SEC-01 (HTTP bucket saturation regression): returns 503 Retry-After for new student while preserving exhausted quota and active concurrency', async () => {
+  let nowMs = 1_700_000_000_000;
+  const activeDeferred = createDeferred<{ text?: string }>();
+  const activeStarted = createDeferred<void>();
+
+  const limiter = createGeminiRateLimiter({
+    now: () => nowMs,
+    maxTrackedBuckets: 2,
+    chat: {
+      burstMax: 5,
+      burstWindowMs: 60_000,
+      rollingMax: 2,
+      rollingWindowMs: 120_000,
+      maxConcurrent: 1,
+    },
+  });
+
+  const verifier: FirebaseTokenVerifier = async (token) => {
+    if (token === 'tok-1') return { uid: 'uid_one', email_verified: true };
+    if (token === 'tok-2') return { uid: 'uid_two', email_verified: true };
+    if (token === 'tok-3') return { uid: 'uid_three', email_verified: true };
+    throw new Error('Bad token');
+  };
+
+  let callIndex = 0;
+  await withMockServer(
+    {
+      rateLimiter: limiter,
+      verifyIdToken: verifier,
+      totalTimeoutMs: 2_000,
+      getClient: () => ({
+        models: { generateContent: async () => ({ text: makePlanJson() }) },
+        chats: {
+          create: () => ({
+            sendMessage: async () => {
+              callIndex += 1;
+              if (callIndex === 3) {
+                activeStarted.resolve();
+                return activeDeferred.promise;
+              }
+              return { text: 'ok' };
+            },
+          }),
+        },
+      }),
+    },
+    async (baseUrl) => {
+      // Student 1 exhausts daily quota (2 requests)
+      for (let i = 0; i < 2; i += 1) {
+        const res = await fetch(`${baseUrl}/api/gemini/chat`, {
+          method: 'POST',
+          headers: authHeaders('tok-1'),
+          body: JSON.stringify(SAMPLE_CHAT_BODY),
+        });
+        assert.equal(res.status, 200);
+      }
+
+      // Student 2 starts an active in-flight request (fills maxTrackedBuckets = 2)
+      const uidTwoPromise = fetch(`${baseUrl}/api/gemini/chat`, {
+        method: 'POST',
+        headers: authHeaders('tok-2'),
+        body: JSON.stringify(SAMPLE_CHAT_BODY),
+      });
+      await activeStarted.promise;
+      assert.equal(limiter.getTrackedBucketCount(), 2);
+      assert.equal(limiter.getActiveConcurrency('chat', 'uid_two'), 1);
+
+      // Student 3 attempts to create a new bucket -> HTTP 503 fail-closed with Retry-After
+      const uidThreeBlocked = await fetch(`${baseUrl}/api/gemini/chat`, {
+        method: 'POST',
+        headers: authHeaders('tok-3'),
+        body: JSON.stringify(SAMPLE_CHAT_BODY),
+      });
+      assert.equal(uidThreeBlocked.status, 503);
+      assert.equal(
+        uidThreeBlocked.headers.get('retry-after'),
+        String(CAPACITY_RETRY_AFTER_SECONDS)
+      );
+      const body3 = (await uidThreeBlocked.json()) as { error: string; code: string };
+      assert.equal(body3.code, 'service_unavailable');
+      assert.equal(body3.error.includes('uid_'), false);
+
+      // Student 1 still receives 429 (quota history preserved)
+      const uidOneBlocked = await fetch(`${baseUrl}/api/gemini/chat`, {
+        method: 'POST',
+        headers: authHeaders('tok-1'),
+        body: JSON.stringify(SAMPLE_CHAT_BODY),
+      });
+      assert.equal(uidOneBlocked.status, 429);
+
+      // Student 2 still has active concurrency = 1 and second concurrent call returns 429
+      const uidTwoConcurrent = await fetch(`${baseUrl}/api/gemini/chat`, {
+        method: 'POST',
+        headers: authHeaders('tok-2'),
+        body: JSON.stringify(SAMPLE_CHAT_BODY),
+      });
+      assert.equal(uidTwoConcurrent.status, 429);
+
+      // Finish Student 2's in-flight request and expire rolling window -> Student 3 succeeds
+      activeDeferred.resolve({ text: 'done' });
+      const uidTwoRes = await uidTwoPromise;
+      assert.equal(uidTwoRes.status, 200);
+      assert.equal(limiter.getActiveConcurrency('chat', 'uid_two'), 0);
+
+      nowMs += 130_000;
+      const uidThreeRecovered = await fetch(`${baseUrl}/api/gemini/chat`, {
+        method: 'POST',
+        headers: authHeaders('tok-3'),
+        body: JSON.stringify(SAMPLE_CHAT_BODY),
+      });
+      assert.equal(uidThreeRecovered.status, 200);
+    }
+  );
+});
+

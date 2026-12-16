@@ -38,9 +38,14 @@ export interface RateLimitAcquireSuccess {
 export interface RateLimitAcquireRejected {
   allowed: false;
   endpoint: GeminiRateLimitEndpoint;
-  reason: 'burst_limit' | 'rolling_limit' | 'concurrency_limit' | 'invalid_identity';
-  status: 401 | 429;
-  code: 'unauthenticated' | 'rate_limited';
+  reason:
+    | 'burst_limit'
+    | 'rolling_limit'
+    | 'concurrency_limit'
+    | 'invalid_identity'
+    | 'capacity_exceeded';
+  status: 401 | 429 | 503;
+  code: 'unauthenticated' | 'rate_limited' | 'service_unavailable';
   retryAfterSeconds: number;
   message: string;
 }
@@ -57,6 +62,7 @@ interface BucketState {
 export const DEFAULT_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 export const DEFAULT_MAX_TRACKED_BUCKETS = 10_000;
 export const CONCURRENCY_RETRY_AFTER_SECONDS = 5;
+export const CAPACITY_RETRY_AFTER_SECONDS = 60;
 export const ROLLING_WINDOW_24H_MS = 24 * 60 * 60 * 1000;
 export const BURST_WINDOW_1M_MS = 60 * 1000;
 
@@ -145,7 +151,7 @@ export interface GeminiRateLimiter {
 /**
  * Best-effort single-instance in-memory rate limiter + concurrency guard for Gemini endpoints.
  *
- * Deployment limitation (explicitly documented per SEC-01):
+ * Security & deployment notes:
  * - Enforces per-UID burst, rolling 24-hour, and concurrency caps within this Node process only.
  * - On multi-instance or autoscaling runtimes (e.g. Cloud Run), counters are local to each
  *   instance and reset on instance restart or scale-in.
@@ -164,7 +170,11 @@ export function createGeminiRateLimiter(
 
   const nowFn = config.now ?? Date.now;
   const cleanupIntervalMs = Math.max(1_000, config.cleanupIntervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS);
-  const maxTrackedBuckets = Math.max(10, config.maxTrackedBuckets ?? DEFAULT_MAX_TRACKED_BUCKETS);
+  const rawMaxBuckets = config.maxTrackedBuckets ?? DEFAULT_MAX_TRACKED_BUCKETS;
+  const maxTrackedBuckets =
+    Number.isFinite(rawMaxBuckets) && rawMaxBuckets >= 1
+      ? Math.floor(rawMaxBuckets)
+      : DEFAULT_MAX_TRACKED_BUCKETS;
 
   const buckets = new Map<string, BucketState>();
   let lastCleanupAt = nowFn();
@@ -176,8 +186,8 @@ export function createGeminiRateLimiter(
     key.startsWith('plan-week:') ? 'plan-week' : 'chat';
 
   /**
-   * Removes expired timestamps and deletes ONLY completely idle, expired buckets.
-   * Never deletes a bucket with active concurrent requests or unexpired window entries.
+   * Removes expired timestamps and deletes ONLY completely idle, fully expired buckets.
+   * Never deletes a bucket with active concurrent requests or unexpired burst/rolling entries.
    */
   const cleanupExpired = (nowOverrideMs?: number): number => {
     const nowMs = nowOverrideMs ?? nowFn();
@@ -205,25 +215,6 @@ export function createGeminiRateLimiter(
     return removedCount;
   };
 
-  const evictOldestIdleIfNeeded = () => {
-    if (buckets.size < maxTrackedBuckets) {
-      return;
-    }
-    let oldestIdleKey: string | null = null;
-    let oldestActivity = Number.POSITIVE_INFINITY;
-
-    for (const [key, bucket] of buckets.entries()) {
-      if (bucket.activeConcurrent === 0 && bucket.lastActivityAt < oldestActivity) {
-        oldestActivity = bucket.lastActivityAt;
-        oldestIdleKey = key;
-      }
-    }
-
-    if (oldestIdleKey) {
-      buckets.delete(oldestIdleKey);
-    }
-  };
-
   const cleanupTimer = setInterval(() => {
     cleanupExpired();
   }, cleanupIntervalMs);
@@ -249,7 +240,7 @@ export function createGeminiRateLimiter(
     }
 
     const nowMs = nowFn();
-    if (nowMs - lastCleanupAt >= cleanupIntervalMs || buckets.size >= maxTrackedBuckets) {
+    if (nowMs - lastCleanupAt >= cleanupIntervalMs) {
       cleanupExpired(nowMs);
     }
 
@@ -258,7 +249,21 @@ export function createGeminiRateLimiter(
     let bucket = buckets.get(key);
 
     if (!bucket) {
-      evictOldestIdleIfNeeded();
+      if (buckets.size >= maxTrackedBuckets) {
+        cleanupExpired(nowMs);
+      }
+      if (buckets.size >= maxTrackedBuckets) {
+        return {
+          allowed: false,
+          endpoint,
+          reason: 'capacity_exceeded',
+          status: 503,
+          code: 'service_unavailable',
+          retryAfterSeconds: CAPACITY_RETRY_AFTER_SECONDS,
+          message:
+            'The AI study service is temporarily at capacity. Please try again in a few moments.',
+        };
+      }
       bucket = {
         activeConcurrent: 0,
         burstTimestamps: [],

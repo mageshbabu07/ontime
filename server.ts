@@ -570,7 +570,7 @@ function createGeminiRateLimitMiddleware(
     const authUser = res.locals.authUser as VerifiedStudentContext | undefined;
     const decision = rateLimiter.acquire(endpoint, authUser?.uid);
     if (!decision.allowed) {
-      if (decision.status === 429) {
+      if (decision.status === 429 || decision.status === 503) {
         res.setHeader('Retry-After', String(decision.retryAfterSeconds));
       }
       res.status(decision.status).json({
