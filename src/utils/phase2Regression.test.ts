@@ -881,8 +881,9 @@ test('Issue 3 (mock): upstream 503, 504, timeout, auth error, and internal SDK e
   assert.equal(authClassified.status, 503);
   assert.equal(authClassified.code, 'auth_error');
 
-  // Chat endpoint forwards abortSignal & systemInstruction
+  // Chat endpoint forwards abortSignal, static systemInstruction, and structured assignment context
   let receivedChatSystemInstruction = '';
+  let receivedChatMessage = '';
   let receivedChatSignal: AbortSignal | undefined;
   await withMockServer(
     {
@@ -895,6 +896,7 @@ test('Issue 3 (mock): upstream 503, 504, timeout, auth error, and internal SDK e
               abortSignal?: AbortSignal;
             };
             receivedChatSystemInstruction = cfg?.systemInstruction ?? '';
+            receivedChatMessage = typeof params.message === 'string' ? params.message : '';
             receivedChatSignal = cfg?.abortSignal;
             return { text: 'Stay focused!' };
           },
@@ -913,7 +915,9 @@ test('Issue 3 (mock): upstream 503, 504, timeout, auth error, and internal SDK e
         }),
       });
       assert.equal(res.status, 200);
-      assert.ok(receivedChatSystemInstruction.includes('Problem Set 4'));
+      assert.ok(receivedChatSystemInstruction.includes('Study Coach'));
+      assert.equal(receivedChatSystemInstruction.includes('Problem Set 4'), false);
+      assert.ok(receivedChatMessage.includes('Problem Set 4'));
       assert.ok(receivedChatSignal instanceof AbortSignal);
     }
   );
