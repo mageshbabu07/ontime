@@ -7,6 +7,11 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
+import {
+  createGeminiRateLimiter,
+  type GeminiRateLimitEndpoint,
+  type GeminiRateLimiter,
+} from './serverRateLimiter';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -359,15 +364,50 @@ export function classifyGeminiError(
 
 /**
  * Enforces a hard total wall-clock deadline across the SDK call AND any retries.
- * Aborts the underlying fetch via AbortSignal and rejects with GeminiDeadlineError.
+ * Aborts the underlying fetch via AbortSignal on timeout or optional external client abort.
  */
 export async function withGeminiDeadline<T>(
   operation: (signal: AbortSignal) => Promise<T>,
-  totalTimeoutMs: number = GEMINI_TOTAL_TIMEOUT_MS
+  totalTimeoutMs: number = GEMINI_TOTAL_TIMEOUT_MS,
+  externalSignal?: AbortSignal
 ): Promise<T> {
   const controller = new AbortController();
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   let didTimeout = false;
+
+  const onExternalAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(externalSignal?.reason ?? new Error('Request cancelled'));
+    }
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+      const abortErr = new Error('Request cancelled');
+      abortErr.name = 'AbortError';
+      return Promise.reject(abortErr);
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  let rejectAbort: ((reason?: unknown) => void) | undefined;
+  const externalAbortPromise = externalSignal
+    ? new Promise<never>((_resolve, reject) => {
+        rejectAbort = reject;
+      })
+    : null;
+
+  const handleAbortRejection = () => {
+    if (!didTimeout && rejectAbort) {
+      const abortErr = new Error('Request cancelled');
+      abortErr.name = 'AbortError';
+      rejectAbort(abortErr);
+    }
+  };
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', handleAbortRejection, { once: true });
+  }
 
   const deadlinePromise = new Promise<never>((_resolve, reject) => {
     timeoutId = setTimeout(() => {
@@ -379,7 +419,11 @@ export async function withGeminiDeadline<T>(
   });
 
   try {
-    return await Promise.race([operation(controller.signal), deadlinePromise]);
+    const racers: Promise<T>[] = [operation(controller.signal), deadlinePromise];
+    if (externalAbortPromise) {
+      racers.push(externalAbortPromise);
+    }
+    return await Promise.race(racers);
   } catch (error) {
     if (didTimeout) {
       throw new GeminiDeadlineError();
@@ -388,6 +432,10 @@ export async function withGeminiDeadline<T>(
   } finally {
     if (timeoutId !== undefined) {
       clearTimeout(timeoutId);
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+      externalSignal.removeEventListener('abort', handleAbortRejection);
     }
   }
 }
@@ -499,6 +547,74 @@ export interface CreateAppOptions {
   getClient?: () => GeminiClientLike | null;
   totalTimeoutMs?: number;
   verifyIdToken?: FirebaseTokenVerifier;
+  rateLimiter?: GeminiRateLimiter;
+}
+
+/**
+ * Applies SEC-01 best-effort per-UID burst, rolling 24h, and concurrency limits.
+ *
+ * Security & deployment notes:
+ * - Keyed strictly by verified Firebase `res.locals.authUser.uid` (never body uid/email/role).
+ * - Does NOT configure `trust proxy` or read arbitrary `X-Forwarded-For` headers: without a
+ *   verified proxy-hop topology, client IP headers can be spoofed or collapse all users onto
+ *   one proxy IP, so reliable IP-based limiting is intentionally omitted here while unverified
+ *   traffic is already blocked by `requireAuth` (401/403) before reaching this limiter.
+ * - Runs in-memory per server instance; Cloud Run horizontal scaling / restarts do not share
+ *   counters across instances.
+ */
+function createGeminiRateLimitMiddleware(
+  endpoint: GeminiRateLimitEndpoint,
+  rateLimiter: GeminiRateLimiter
+) {
+  return (_req: Request, res: Response, next: NextFunction): void => {
+    const authUser = res.locals.authUser as VerifiedStudentContext | undefined;
+    const decision = rateLimiter.acquire(endpoint, authUser?.uid);
+    if (!decision.allowed) {
+      if (decision.status === 429) {
+        res.setHeader('Retry-After', String(decision.retryAfterSeconds));
+      }
+      res.status(decision.status).json({
+        error: decision.message,
+        code: decision.code,
+      });
+      return;
+    }
+
+    const clientAbortController = new AbortController();
+    res.locals.geminiAbortSignal = clientAbortController.signal;
+
+    let released = false;
+    const releaseSlot = () => {
+      if (!released) {
+        released = true;
+        decision.release();
+      }
+    };
+
+    const onClose = () => {
+      if (!res.writableFinished) {
+        releaseSlot();
+        if (!clientAbortController.signal.aborted) {
+          clientAbortController.abort(new Error('Client closed connection'));
+        }
+      }
+    };
+
+    const onFinish = () => {
+      releaseSlot();
+    };
+
+    res.on('close', onClose);
+    res.on('finish', onFinish);
+
+    res.locals.releaseRateLimitSlot = () => {
+      res.off('close', onClose);
+      res.off('finish', onFinish);
+      releaseSlot();
+    };
+
+    next();
+  };
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -507,8 +623,12 @@ export function createApp(options: CreateAppOptions = {}) {
   const requireAuth = createFirebaseAuthMiddleware(
     options.verifyIdToken ?? defaultVerifyFirebaseIdToken
   );
+  const rateLimiter = options.rateLimiter ?? createGeminiRateLimiter();
+  const limitPlanWeek = createGeminiRateLimitMiddleware('plan-week', rateLimiter);
+  const limitChat = createGeminiRateLimitMiddleware('chat', rateLimiter);
 
   const app = express();
+  app.locals.rateLimiter = rateLimiter;
   app.use(express.json({ limit: '1mb' }));
 
   // Health check
@@ -542,49 +662,52 @@ export function createApp(options: CreateAppOptions = {}) {
   };
 
   // Plan My Week endpoint using Gemini 4 Hydrogen (requires verified Firebase ID token)
-  app.post('/api/gemini/plan-week', requireAuth, async (req, res) => {
+  app.post('/api/gemini/plan-week', requireAuth, limitPlanWeek, async (req, res) => {
     const authUser = res.locals.authUser as VerifiedStudentContext | undefined;
-    const ai = resolveClient();
-    if (!ai) {
-      res.status(503).json({
-        error: 'Gemini API key is not configured in environment secrets.',
-        code: 'auth_error',
-      });
-      return;
-    }
-
-    const { assignments, studentName, currentDateIso } = req.body as {
-      assignments?: AssignmentSummaryInput[];
-      studentName?: string;
-      currentDateIso?: string;
-    };
-
-    if (!Array.isArray(assignments) || assignments.length === 0) {
-      res.status(400).json({
-        error: 'Add at least one pending assignment to generate a study plan.',
-        code: 'bad_request',
-      });
-      return;
-    }
-
-    const sanitizedList = assignments.slice(0, 25).map((a) => ({
-      subject: String(a.subject || '').slice(0, 80),
-      title: String(a.title || '').slice(0, 120),
-      description: String(a.description || '').slice(0, 300),
-      dueDate: String(a.dueDate || '').slice(0, 40),
-      priority: String(a.priority || 'medium'),
-    }));
-
-    const prompt = [
-      `Student name: ${studentName || 'Student'}`,
-      `Current date/time: ${currentDateIso || new Date().toISOString()}`,
-      `Pending assignments (JSON):`,
-      JSON.stringify(sanitizedList, null, 2),
-      `Create a practical, realistic 7-day day-by-day study plan starting today that prioritizes urgent and high-priority deadlines without burning out the student. Include at most 7 days and NO MORE THAN 2 focused study blocks per day (combine related assignments into a cohesive study block when needed). Every study block must have a non-empty assignmentTitle, subject, and duration.`,
-    ].join('\n\n');
-
+    const releaseSlot = res.locals.releaseRateLimitSlot as (() => void) | undefined;
+    const clientAbortSignal = res.locals.geminiAbortSignal as AbortSignal | undefined;
     const startedAt = Date.now();
+
     try {
+      const ai = resolveClient();
+      if (!ai) {
+        res.status(503).json({
+          error: 'Gemini API key is not configured in environment secrets.',
+          code: 'auth_error',
+        });
+        return;
+      }
+
+      const { assignments, studentName, currentDateIso } = req.body as {
+        assignments?: AssignmentSummaryInput[];
+        studentName?: string;
+        currentDateIso?: string;
+      };
+
+      if (!Array.isArray(assignments) || assignments.length === 0) {
+        res.status(400).json({
+          error: 'Add at least one pending assignment to generate a study plan.',
+          code: 'bad_request',
+        });
+        return;
+      }
+
+      const sanitizedList = assignments.slice(0, 25).map((a) => ({
+        subject: String(a.subject || '').slice(0, 80),
+        title: String(a.title || '').slice(0, 120),
+        description: String(a.description || '').slice(0, 300),
+        dueDate: String(a.dueDate || '').slice(0, 40),
+        priority: String(a.priority || 'medium'),
+      }));
+
+      const prompt = [
+        `Student name: ${studentName || 'Student'}`,
+        `Current date/time: ${currentDateIso || new Date().toISOString()}`,
+        `Pending assignments (JSON):`,
+        JSON.stringify(sanitizedList, null, 2),
+        `Create a practical, realistic 7-day day-by-day study plan starting today that prioritizes urgent and high-priority deadlines without burning out the student. Include at most 7 days and NO MORE THAN 2 focused study blocks per day (combine related assignments into a cohesive study block when needed). Every study block must have a non-empty assignmentTitle, subject, and duration.`,
+      ].join('\n\n');
+
       const response = await withGeminiDeadline(
         (abortSignal) =>
           ai.models.generateContent({
@@ -650,7 +773,8 @@ export function createApp(options: CreateAppOptions = {}) {
               },
             },
           }),
-        totalTimeoutMs
+        totalTimeoutMs,
+        clientAbortSignal
       );
 
       const rawText = (response.text ?? '').trim();
@@ -664,8 +788,13 @@ export function createApp(options: CreateAppOptions = {}) {
       }
 
       const plan = normalizeGeneratedStudyPlan(parsed);
-      res.json({ plan });
+      if (!res.writableEnded && !res.destroyed) {
+        res.json({ plan });
+      }
     } catch (error) {
+      if (clientAbortSignal?.aborted && !(error instanceof GeminiDeadlineError)) {
+        return;
+      }
       const classified = classifyGeminiError(
         error,
         error instanceof GeminiDeadlineError
@@ -677,75 +806,82 @@ export function createApp(options: CreateAppOptions = {}) {
         error,
         authUser?.uid
       );
-      res.status(classified.status).json({
-        error: classified.message,
-        code: classified.code,
-      });
+      if (!res.writableEnded && !res.destroyed) {
+        res.status(classified.status).json({
+          error: classified.message,
+          code: classified.code,
+        });
+      }
+    } finally {
+      releaseSlot?.();
     }
   });
 
   // Multi-turn Study Coach chatbot endpoint (requires verified Firebase ID token)
-  app.post('/api/gemini/chat', requireAuth, async (req, res) => {
+  app.post('/api/gemini/chat', requireAuth, limitChat, async (req, res) => {
     const authUser = res.locals.authUser as VerifiedStudentContext | undefined;
-    const ai = resolveClient();
-    if (!ai) {
-      res.status(503).json({
-        error: 'Gemini API key is not configured in environment secrets.',
-        code: 'auth_error',
-      });
-      return;
-    }
-
-    const { messages, assignments, studentName } = req.body as {
-      messages?: ChatTurnInput[];
-      assignments?: AssignmentSummaryInput[];
-      studentName?: string;
-    };
-
-    if (!Array.isArray(messages) || messages.length === 0) {
-      res.status(400).json({
-        error: 'Message history is required.',
-        code: 'bad_request',
-      });
-      return;
-    }
-
-    const latestMessage = messages[messages.length - 1];
-    if (!latestMessage || latestMessage.role !== 'user' || !latestMessage.text.trim()) {
-      res.status(400).json({
-        error: 'Latest message must be a non-empty user turn.',
-        code: 'bad_request',
-      });
-      return;
-    }
-
-    const assignmentContext = Array.isArray(assignments) && assignments.length > 0
-      ? assignments
-          .slice(0, 20)
-          .map(
-            (a) =>
-              `- [${a.priority.toUpperCase()}] ${a.subject}: ${a.title} (Due: ${a.dueDate})${
-                a.description ? ` — ${a.description.slice(0, 120)}` : ''
-              }`
-          )
-          .join('\n')
-      : 'No pending assignments right now.';
-
-    const systemInstruction = [
-      `You are a focused, supportive Study Coach inside the OnTime student assignment tracker app helping ${studentName || 'a student'}.`,
-      `Today's date is ${new Date().toDateString()}.`,
-      `Here are the student's current pending assignments:`,
-      assignmentContext,
-      `Help them break down tasks, beat procrastination, plan study blocks, and understand assignment workflows. Keep responses clear, well-structured, concise (under 180 words unless asked for more), and tailored to their actual assignments.`,
-    ].join('\n\n');
-
-    const history = messages.slice(0, -1).map((m) => ({
-      role: m.role,
-      parts: [{ text: String(m.text || '') }],
-    }));
-
+    const releaseSlot = res.locals.releaseRateLimitSlot as (() => void) | undefined;
+    const clientAbortSignal = res.locals.geminiAbortSignal as AbortSignal | undefined;
     const startedAt = Date.now();
+
     try {
+      const ai = resolveClient();
+      if (!ai) {
+        res.status(503).json({
+          error: 'Gemini API key is not configured in environment secrets.',
+          code: 'auth_error',
+        });
+        return;
+      }
+
+      const { messages, assignments, studentName } = req.body as {
+        messages?: ChatTurnInput[];
+        assignments?: AssignmentSummaryInput[];
+        studentName?: string;
+      };
+
+      if (!Array.isArray(messages) || messages.length === 0) {
+        res.status(400).json({
+          error: 'Message history is required.',
+          code: 'bad_request',
+        });
+        return;
+      }
+
+      const latestMessage = messages[messages.length - 1];
+      if (!latestMessage || latestMessage.role !== 'user' || !latestMessage.text.trim()) {
+        res.status(400).json({
+          error: 'Latest message must be a non-empty user turn.',
+          code: 'bad_request',
+        });
+        return;
+      }
+
+      const assignmentContext = Array.isArray(assignments) && assignments.length > 0
+        ? assignments
+            .slice(0, 20)
+            .map(
+              (a) =>
+                `- [${a.priority.toUpperCase()}] ${a.subject}: ${a.title} (Due: ${a.dueDate})${
+                  a.description ? ` — ${a.description.slice(0, 120)}` : ''
+                }`
+            )
+            .join('\n')
+        : 'No pending assignments right now.';
+
+      const systemInstruction = [
+        `You are a focused, supportive Study Coach inside the OnTime student assignment tracker app helping ${studentName || 'a student'}.`,
+        `Today's date is ${new Date().toDateString()}.`,
+        `Here are the student's current pending assignments:`,
+        assignmentContext,
+        `Help them break down tasks, beat procrastination, plan study blocks, and understand assignment workflows. Keep responses clear, well-structured, concise (under 180 words unless asked for more), and tailored to their actual assignments.`,
+      ].join('\n\n');
+
+      const history = messages.slice(0, -1).map((m) => ({
+        role: m.role,
+        parts: [{ text: String(m.text || '') }],
+      }));
+
       const response = await withGeminiDeadline(
         (abortSignal) => {
           const chat = ai.chats.create({
@@ -766,13 +902,19 @@ export function createApp(options: CreateAppOptions = {}) {
             },
           });
         },
-        totalTimeoutMs
+        totalTimeoutMs,
+        clientAbortSignal
       );
 
-      res.json({
-        reply: (response.text ?? '').trim() || 'I am ready to help with your study plan.',
-      });
+      if (!res.writableEnded && !res.destroyed) {
+        res.json({
+          reply: (response.text ?? '').trim() || 'I am ready to help with your study plan.',
+        });
+      }
     } catch (error) {
+      if (clientAbortSignal?.aborted && !(error instanceof GeminiDeadlineError)) {
+        return;
+      }
       const classified = classifyGeminiError(
         error,
         error instanceof GeminiDeadlineError
@@ -784,10 +926,14 @@ export function createApp(options: CreateAppOptions = {}) {
         error,
         authUser?.uid
       );
-      res.status(classified.status).json({
-        error: classified.message,
-        code: classified.code,
-      });
+      if (!res.writableEnded && !res.destroyed) {
+        res.status(classified.status).json({
+          error: classified.message,
+          code: classified.code,
+        });
+      }
+    } finally {
+      releaseSlot?.();
     }
   });
 
