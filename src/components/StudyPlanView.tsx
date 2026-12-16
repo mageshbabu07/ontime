@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CalendarDays, Loader2, Sparkles, WifiOff } from 'lucide-react';
 import type { StudyPlanResponse } from '../types';
+import { fetchWithFirebaseAuth } from '../firebase';
 import {
   STUDY_PLAN_MAX_DAYS,
   STUDY_PLAN_MAX_TASKS_PER_DAY,
@@ -74,6 +75,18 @@ export async function parseStudyPlanApiResponse(
       typeof data?.error === 'string' && data.error.trim()
         ? data.error.trim()
         : null;
+    if (response.status === 401) {
+      throw new Error(
+        serverMsg ||
+          'Your session could not be verified. Please sign in again and retry.'
+      );
+    }
+    if (response.status === 403) {
+      throw new Error(
+        serverMsg ||
+          'Please verify your email address before generating a study plan.'
+      );
+    }
     if (response.status === 422) {
       throw new Error(
         serverMsg ||
@@ -120,7 +133,7 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
 
     setLoading(true);
     try {
-      const response = await fetch('/api/gemini/plan-week', {
+      const response = await fetchWithFirebaseAuth('/api/gemini/plan-week', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

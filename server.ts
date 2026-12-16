@@ -1,9 +1,12 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -72,7 +75,168 @@ export function redactPotentialSecrets(input: string): string {
   return input
     .replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[REDACTED_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+/g, '[REDACTED_JWT]')
     .replace(/([?&](?:key|api_key|apikey)=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+export interface DecodedFirebaseTokenLike {
+  uid?: unknown;
+  email?: unknown;
+  email_verified?: unknown;
+}
+
+export type FirebaseTokenVerifier = (token: string) => Promise<DecodedFirebaseTokenLike>;
+
+let cachedFirebaseProjectId: string | null = null;
+
+function readFirebaseProjectId(): string | null {
+  if (cachedFirebaseProjectId !== null) {
+    return cachedFirebaseProjectId;
+  }
+  const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+  try {
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: unknown };
+    if (
+      typeof parsed.projectId === 'string' &&
+      parsed.projectId.trim().length > 0 &&
+      parsed.projectId !== 'remixed-project-id'
+    ) {
+      cachedFirebaseProjectId = parsed.projectId.trim();
+      return cachedFirebaseProjectId;
+    }
+  } catch {
+    // Missing or unreadable config is surfaced cleanly when verification runs
+  }
+  return null;
+}
+
+function getDefaultFirebaseAdminAuth() {
+  const projectId = readFirebaseProjectId();
+  if (!projectId) {
+    throw new Error('Firebase project configuration is unavailable.');
+  }
+  const app = getApps().length ? getApp() : initializeApp({ projectId });
+  return getAdminAuth(app);
+}
+
+/**
+ * Verifies a Firebase ID token signature, expiry, audience, and issuer via Firebase Admin.
+ * Uses default verifyIdToken(token) (no IAM role required; works on Starter Tier and
+ * user-owned projects alike). Does not call checkRevoked=true or getUser(), which require
+ * roles/firebaseauth.viewer IAM access.
+ */
+async function defaultVerifyFirebaseIdToken(
+  token: string
+): Promise<DecodedFirebaseTokenLike> {
+  const adminAuth = getDefaultFirebaseAdminAuth();
+  return adminAuth.verifyIdToken(token);
+}
+
+export function extractBearerToken(authorizationHeader: unknown): string | null {
+  if (typeof authorizationHeader !== 'string') {
+    return null;
+  }
+  const trimmed = authorizationHeader.trim();
+  const match = /^Bearer\s+(\S+)$/i.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const token = match[1];
+  if (!token || /\s/.test(token)) {
+    return null;
+  }
+  return token;
+}
+
+export interface VerifiedStudentContext {
+  uid: string;
+  email: string | null;
+}
+
+export function createFirebaseAuthMiddleware(
+  verifyToken: FirebaseTokenVerifier = defaultVerifyFirebaseIdToken
+) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      res.status(401).json({
+        error: 'Authentication required. Please sign in to use AI study features.',
+        code: 'unauthenticated',
+      });
+      return;
+    }
+
+    try {
+      const decoded = await verifyToken(token);
+      if (!decoded || typeof decoded.uid !== 'string' || !decoded.uid.trim()) {
+        res.status(401).json({
+          error: 'Invalid authentication token. Please sign in again.',
+          code: 'invalid_token',
+        });
+        return;
+      }
+
+      if (decoded.email_verified !== true) {
+        res.status(403).json({
+          error: 'Please verify your email address before using AI study features.',
+          code: 'email_not_verified',
+        });
+        return;
+      }
+
+      // Derive identity exclusively from the verified token — ignore client body uid/email/role.
+      const authUser: VerifiedStudentContext = {
+        uid: decoded.uid.trim(),
+        email: typeof decoded.email === 'string' ? decoded.email : null,
+      };
+      res.locals.authUser = authUser;
+      next();
+    } catch (error) {
+      const errCode =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      const errorName = error instanceof Error ? error.name : typeof error;
+
+      if (errCode === 'auth/id-token-expired') {
+        res.status(401).json({
+          error: 'Your session expired. Please retry your request.',
+          code: 'token_expired',
+        });
+        return;
+      }
+
+      if (
+        errCode === 'auth/id-token-revoked' ||
+        errCode === 'auth/user-disabled' ||
+        errCode === 'auth/argument-error' ||
+        errCode === 'auth/invalid-id-token' ||
+        errCode === 'auth/invalid-argument'
+      ) {
+        res.status(401).json({
+          error: 'Invalid authentication token. Please sign in again.',
+          code: 'invalid_token',
+        });
+        return;
+      }
+
+      const rawDetail =
+        error instanceof Error ? redactPotentialSecrets(error.message).slice(0, 200) : '';
+      console.error(
+        JSON.stringify({
+          event: 'firebase_auth_verification_error',
+          code: errCode || 'unknown',
+          errorName,
+          ...(rawDetail ? { detail: rawDetail } : {}),
+        })
+      );
+      res.status(500).json({
+        error: 'Unable to verify authentication right now. Please try again.',
+        code: 'auth_verification_error',
+      });
+    }
+  };
 }
 
 function extractUpstreamHttpStatus(error: unknown): number | null {
@@ -334,11 +498,15 @@ export function normalizeGeneratedStudyPlan(raw: unknown) {
 export interface CreateAppOptions {
   getClient?: () => GeminiClientLike | null;
   totalTimeoutMs?: number;
+  verifyIdToken?: FirebaseTokenVerifier;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
   const resolveClient = options.getClient ?? getGeminiClient;
   const totalTimeoutMs = options.totalTimeoutMs ?? GEMINI_TOTAL_TIMEOUT_MS;
+  const requireAuth = createFirebaseAuthMiddleware(
+    options.verifyIdToken ?? defaultVerifyFirebaseIdToken
+  );
 
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -352,7 +520,8 @@ export function createApp(options: CreateAppOptions = {}) {
     route: string,
     classified: ClassifiedGeminiError,
     durationMs: number,
-    error: unknown
+    error: unknown,
+    authUid?: string
   ) => {
     const errorName = error instanceof Error ? error.name : typeof error;
     const rawDetail =
@@ -361,6 +530,7 @@ export function createApp(options: CreateAppOptions = {}) {
       JSON.stringify({
         event: 'gemini_request_error',
         route,
+        ...(authUid ? { uid: authUid } : {}),
         code: classified.code,
         status: classified.status,
         upstreamStatus: classified.upstreamStatus,
@@ -371,8 +541,9 @@ export function createApp(options: CreateAppOptions = {}) {
     );
   };
 
-  // Plan My Week endpoint using Gemini 4 Hydrogen
-  app.post('/api/gemini/plan-week', async (req, res) => {
+  // Plan My Week endpoint using Gemini 4 Hydrogen (requires verified Firebase ID token)
+  app.post('/api/gemini/plan-week', requireAuth, async (req, res) => {
+    const authUser = res.locals.authUser as VerifiedStudentContext | undefined;
     const ai = resolveClient();
     if (!ai) {
       res.status(503).json({
@@ -503,7 +674,8 @@ export function createApp(options: CreateAppOptions = {}) {
         '/api/gemini/plan-week',
         classified,
         Date.now() - startedAt,
-        error
+        error,
+        authUser?.uid
       );
       res.status(classified.status).json({
         error: classified.message,
@@ -512,8 +684,9 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  // Multi-turn Study Coach chatbot endpoint
-  app.post('/api/gemini/chat', async (req, res) => {
+  // Multi-turn Study Coach chatbot endpoint (requires verified Firebase ID token)
+  app.post('/api/gemini/chat', requireAuth, async (req, res) => {
+    const authUser = res.locals.authUser as VerifiedStudentContext | undefined;
     const ai = resolveClient();
     if (!ai) {
       res.status(503).json({
@@ -608,7 +781,8 @@ export function createApp(options: CreateAppOptions = {}) {
         '/api/gemini/chat',
         classified,
         Date.now() - startedAt,
-        error
+        error,
+        authUser?.uid
       );
       res.status(classified.status).json({
         error: classified.message,

@@ -149,6 +149,13 @@ export function enqueueSyncOperation(
       existing.basePlanExists !== undefined
         ? existing.basePlanExists
         : nextOp.basePlanExists;
+    const allowLegacyTimestampOverwrite =
+      existing.allowLegacyTimestampOverwrite ??
+      nextOp.allowLegacyTimestampOverwrite;
+    const expectedLegacyServerPlan =
+      existing.expectedLegacyServerPlan !== undefined
+        ? existing.expectedLegacyServerPlan
+        : nextOp.expectedLegacyServerPlan;
 
     return [
       ...rest,
@@ -156,6 +163,12 @@ export function enqueueSyncOperation(
         ...nextOp,
         baseServerVersion,
         basePlanExists,
+        ...(allowLegacyTimestampOverwrite
+          ? { allowLegacyTimestampOverwrite: true }
+          : {}),
+        ...(expectedLegacyServerPlan !== undefined
+          ? { expectedLegacyServerPlan }
+          : {}),
         failedError: undefined,
       },
     ];
@@ -343,7 +356,8 @@ export function resolveStudyPlanConflictInQueue(
     conflict.reason === 'missing-server-timestamp' ||
     conflict.reason === 'invalid-server-timestamp';
 
-  // Re-enqueue against the exact server version the user just reviewed (no blind overwrite)
+  // Re-enqueue against the exact server version (or exact reviewed legacy snapshot)
+  // so no cloud edit occurring after review can be silently overwritten.
   const resolvedOp: PendingSyncOperation = {
     key: STUDY_PLAN_OP_KEY,
     kind: 'study_plan_save',
@@ -351,7 +365,12 @@ export function resolveStudyPlanConflictInQueue(
     queuedAt: resolvedAt,
     baseServerVersion: conflict.serverVersion,
     basePlanExists: conflict.serverPlan !== null,
-    ...(isLegacyTimestampConflict ? { allowLegacyTimestampOverwrite: true } : {}),
+    ...(isLegacyTimestampConflict
+      ? {
+          allowLegacyTimestampOverwrite: true,
+          expectedLegacyServerPlan: conflict.serverPlan,
+        }
+      : {}),
   };
 
   return {

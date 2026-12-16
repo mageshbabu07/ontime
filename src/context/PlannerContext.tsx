@@ -376,6 +376,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
             baseServerVersion: op.baseServerVersion,
             basePlanExists: op.basePlanExists,
             allowLegacyTimestampOverwrite: op.allowLegacyTimestampOverwrite,
+            expectedLegacyServerPlan: op.expectedLegacyServerPlan,
           });
           return;
       }

@@ -172,6 +172,7 @@ export type PendingSyncOperation =
       baseServerVersion?: string | null;
       basePlanExists?: boolean;
       allowLegacyTimestampOverwrite?: boolean;
+      expectedLegacyServerPlan?: StudyPlanResponse | null;
       conflict?: StudyPlanConflictInfo;
       failedError?: string;
     };

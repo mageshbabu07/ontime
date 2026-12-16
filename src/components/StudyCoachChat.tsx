@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Bot, Loader2, Send, Trash2, WifiOff } from 'lucide-react';
 import type { ChatMessage } from '../types';
+import { fetchWithFirebaseAuth } from '../firebase';
 import { usePlanner } from '../context/PlannerContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
@@ -96,7 +97,7 @@ export const StudyCoachChat: React.FC = () => {
     setSending(true);
 
     try {
-      const response = await fetch('/api/gemini/chat', {
+      const response = await fetchWithFirebaseAuth('/api/gemini/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -112,15 +113,41 @@ export const StudyCoachChat: React.FC = () => {
         }),
       });
 
-      const data = await response.json();
+      let data: { reply?: unknown; error?: unknown } | null = null;
+      try {
+        const parsed = await response.json();
+        if (typeof parsed === 'object' && parsed !== null) {
+          data = parsed as { reply?: unknown; error?: unknown };
+        }
+      } catch {
+        data = null;
+      }
+
       if (!response.ok) {
-        throw new Error(data.error || 'Could not reach Study Coach.');
+        const serverMsg =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : null;
+        if (response.status === 401) {
+          throw new Error(
+            serverMsg || 'Your session could not be verified. Please sign in again.'
+          );
+        }
+        if (response.status === 403) {
+          throw new Error(
+            serverMsg || 'Please verify your email address before using Study Coach.'
+          );
+        }
+        throw new Error(serverMsg || 'Could not reach Study Coach.');
       }
 
       const modelTurn: ChatMessage = {
         id: `m_${Date.now()}_m`,
         role: 'model',
-        text: data.reply || 'Let me know what assignment you want to tackle next.',
+        text:
+          typeof data?.reply === 'string' && data.reply.trim()
+            ? data.reply
+            : 'Let me know what assignment you want to tackle next.',
         timestamp: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, modelTurn]);

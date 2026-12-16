@@ -399,6 +399,37 @@ export async function signOutFirebase(): Promise<void> {
   }
 }
 
+/**
+ * Performs an authenticated fetch against protected ONTIME backend routes using
+ * the active Firebase user's ID token (`Authorization: Bearer <token>`).
+ * Refreshes the token once and retries if the server responds with HTTP 401.
+ */
+export async function fetchWithFirebaseAuth(
+  url: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Please sign in to use AI study features.');
+  }
+
+  const sendWithToken = async (forceRefresh: boolean): Promise<Response> => {
+    const idToken = await currentUser.getIdToken(forceRefresh);
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${idToken}`);
+    if (init.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return fetch(url, { ...init, headers });
+  };
+
+  const firstResponse = await sendWithToken(false);
+  if (firstResponse.status === 401) {
+    return sendWithToken(true);
+  }
+  return firstResponse;
+}
+
 export async function ensureUserProfileDoc(user: StudentUser): Promise<void> {
   if (!auth.currentUser || auth.currentUser.uid !== user.uid) {
     return;
@@ -1060,6 +1091,7 @@ export interface StudyPlanSaveConcurrencyOptions {
   baseServerVersion?: string | null;
   basePlanExists?: boolean;
   allowLegacyTimestampOverwrite?: boolean;
+  expectedLegacyServerPlan?: StudyPlanResponse | null;
 }
 
 export async function saveStudyPlanToFirestore(
@@ -1105,6 +1137,7 @@ export async function saveStudyPlanToFirestore(
         baseServerVersion: options.baseServerVersion,
         basePlanExists: options.basePlanExists,
         allowLegacyTimestampOverwrite: options.allowLegacyTimestampOverwrite,
+        expectedLegacyServerPlan: options.expectedLegacyServerPlan,
       });
 
       if (decision.action === 'conflict') {

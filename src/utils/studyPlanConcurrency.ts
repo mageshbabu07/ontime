@@ -17,6 +17,7 @@ export interface StudyPlanWriteEvaluationInput {
   baseServerVersion?: string | null;
   basePlanExists?: boolean;
   allowLegacyTimestampOverwrite?: boolean;
+  expectedLegacyServerPlan?: StudyPlanResponse | null;
 }
 
 export type StudyPlanWriteDecision =
@@ -210,36 +211,59 @@ export function evaluateStudyPlanWrite(
     };
   }
 
-  if (serverVersion.status === 'missing') {
-    if (input.allowLegacyTimestampOverwrite === true) {
-      return {
-        action: 'update',
-        serverVersion: '',
-      };
-    }
-    return {
-      action: 'conflict',
-      reason: 'missing-server-timestamp',
-      message:
-        'The cloud study plan is missing its server timestamp, so ONTIME paused automatic overwriting to protect your work. Choose which version to keep.',
-      serverPlan: input.serverPlan,
-      serverVersion: null,
-      baseServerVersion: baseVersion,
-    };
-  }
+  if (serverVersion.status === 'missing' || serverVersion.status === 'invalid' || !serverVersion.token) {
+    const legacyReason =
+      serverVersion.status === 'missing'
+        ? 'missing-server-timestamp'
+        : 'invalid-server-timestamp';
 
-  if (serverVersion.status === 'invalid' || !serverVersion.token) {
+    // Legacy explicit resolution must NEVER bypass cloud content verification.
     if (input.allowLegacyTimestampOverwrite === true) {
+      if (
+        input.expectedLegacyServerPlan !== undefined &&
+        input.expectedLegacyServerPlan !== null &&
+        input.serverPlan !== null &&
+        areStudyPlansEqual(input.serverPlan, input.expectedLegacyServerPlan)
+      ) {
+        return {
+          action: 'update',
+          serverVersion: '',
+        };
+      }
+
+      if (
+        input.expectedLegacyServerPlan !== undefined &&
+        input.expectedLegacyServerPlan !== null
+      ) {
+        return {
+          action: 'conflict',
+          reason: legacyReason,
+          message:
+            'The cloud study plan changed after you reviewed the conflict. Both versions have been preserved—please review the latest cloud version before overwriting.',
+          serverPlan: input.serverPlan,
+          serverVersion: null,
+          baseServerVersion: baseVersion,
+        };
+      }
+
       return {
-        action: 'update',
-        serverVersion: '',
+        action: 'conflict',
+        reason: legacyReason,
+        message:
+          'This legacy cloud update cannot be applied without the reviewed cloud snapshot. Both versions are preserved—please review the conflict again.',
+        serverPlan: input.serverPlan,
+        serverVersion: null,
+        baseServerVersion: baseVersion,
       };
     }
+
     return {
       action: 'conflict',
-      reason: 'invalid-server-timestamp',
+      reason: legacyReason,
       message:
-        'The cloud study plan has an unrecognized server timestamp, so ONTIME paused automatic overwriting to protect your work. Choose which version to keep.',
+        serverVersion.status === 'missing'
+          ? 'The cloud study plan is missing its server timestamp, so ONTIME paused automatic overwriting to protect your work. Choose which version to keep.'
+          : 'The cloud study plan has an unrecognized server timestamp, so ONTIME paused automatic overwriting to protect your work. Choose which version to keep.',
       serverPlan: input.serverPlan,
       serverVersion: null,
       baseServerVersion: baseVersion,
@@ -252,6 +276,19 @@ export function evaluateStudyPlanWrite(
       reason: 'created-on-server',
       message:
         'A study plan was created on another device while you were offline. Both versions are saved so you can choose which to keep.',
+      serverPlan: input.serverPlan,
+      serverVersion: serverVersion.token,
+      baseServerVersion: null,
+    };
+  }
+
+  // If the doc gained a valid server timestamp after a legacy review, require fresh review.
+  if (input.allowLegacyTimestampOverwrite === true && !baseVersion) {
+    return {
+      action: 'conflict',
+      reason: 'version-mismatch',
+      message:
+        'The cloud study plan was updated with a new server version after you reviewed the conflict. Both versions are preserved for review.',
       serverPlan: input.serverPlan,
       serverVersion: serverVersion.token,
       baseServerVersion: null,

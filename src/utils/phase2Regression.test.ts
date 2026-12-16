@@ -38,8 +38,10 @@ import {
   StudyPlanValidationError,
   classifyGeminiError,
   createApp,
-  normalizeGeneratedStudyPlan,
+  extractBearerToken,
   redactPotentialSecrets,
+  normalizeGeneratedStudyPlan,
+  type FirebaseTokenVerifier,
   type GeminiClientLike,
 } from '../../server';
 import type {
@@ -236,16 +238,217 @@ test('Issue 1: missing and invalid server timestamps safely produce conflicts un
   }
 
   // Explicit user confirmation for a legacy missing-timestamp conflict permits update
+  // ONLY when the exact reviewed cloud snapshot matches the current cloud document.
+  const reviewedLegacyPlan = makePlan('LegacyMissing');
   const explicitResult = evaluateStudyPlanWrite({
     serverExists: true,
     serverUpdatedAt: null,
-    serverPlan: makePlan('LegacyMissing'),
+    serverPlan: reviewedLegacyPlan,
+    incomingPlan: makePlan('UserConfirmed'),
+    baseServerVersion: null,
+    basePlanExists: true,
+    allowLegacyTimestampOverwrite: true,
+    expectedLegacyServerPlan: reviewedLegacyPlan,
+  });
+  assert.equal(explicitResult.action, 'update');
+
+  // Without expectedLegacyServerPlan, allowLegacyTimestampOverwrite MUST NOT bypass content check.
+  const bypassedAttempt = evaluateStudyPlanWrite({
+    serverExists: true,
+    serverUpdatedAt: null,
+    serverPlan: reviewedLegacyPlan,
     incomingPlan: makePlan('UserConfirmed'),
     baseServerVersion: null,
     basePlanExists: true,
     allowLegacyTimestampOverwrite: true,
   });
-  assert.equal(explicitResult.action, 'update');
+  assert.equal(bypassedAttempt.action, 'conflict');
+});
+
+test('Issue 1 (legacy race): Keep my version verifies reviewed cloud snapshot, rejects post-review edits, handles deletion & valid timestamp upgrades, and survives refresh', () => {
+  const reviewedMissingPlan = makePlan('CloudLegacyMissing');
+  const reviewedInvalidPlan = makePlan('CloudLegacyInvalid');
+  const localPlan = makePlan('LocalConfirmed');
+  const otherDevicePlan = makePlan('OtherDeviceEdit');
+
+  // 1) Legacy doc with missing updatedAt -> conflict preserves exact cloud snapshot
+  const initialMissingConflict = evaluateStudyPlanWrite({
+    serverExists: true,
+    serverUpdatedAt: undefined,
+    serverPlan: reviewedMissingPlan,
+    incomingPlan: localPlan,
+    baseServerVersion: null,
+    basePlanExists: true,
+  });
+  assert.equal(initialMissingConflict.action, 'conflict');
+  if (initialMissingConflict.action !== 'conflict') assert.fail('Expected conflict');
+  assert.equal(initialMissingConflict.reason, 'missing-server-timestamp');
+  assert.equal(initialMissingConflict.serverPlan?.summary, reviewedMissingPlan.summary);
+
+  // User chooses "Keep my version" -> queue stores reviewed snapshot alongside flag
+  let missingQueue = markOperationConflict(
+    [
+      {
+        key: STUDY_PLAN_OP_KEY,
+        kind: 'study_plan_save',
+        plan: localPlan,
+        queuedAt: '2026-12-15T12:00:00.000Z',
+        baseServerVersion: null,
+        basePlanExists: true,
+      },
+    ],
+    STUDY_PLAN_OP_KEY,
+    {
+      reason: initialMissingConflict.reason,
+      message: initialMissingConflict.message,
+      detectedAt: '2026-12-15T12:00:00.000Z',
+      serverPlan: initialMissingConflict.serverPlan,
+      serverVersion: initialMissingConflict.serverVersion,
+      baseServerVersion: initialMissingConflict.baseServerVersion,
+    }
+  );
+  const resolvedMissing = resolveStudyPlanConflictInQueue(
+    missingQueue,
+    'keep_local',
+    '2026-12-15T12:05:00.000Z'
+  );
+  assert.equal(resolvedMissing.resolved, true);
+  assert.deepEqual(resolvedMissing.discardedPlans, [reviewedMissingPlan]);
+  const resolvedMissingOp = resolvedMissing.queue[0];
+  assert.ok(resolvedMissingOp && resolvedMissingOp.kind === 'study_plan_save');
+  assert.equal(resolvedMissingOp.allowLegacyTimestampOverwrite, true);
+  assert.deepEqual(resolvedMissingOp.expectedLegacyServerPlan, reviewedMissingPlan);
+
+  // 2) Refresh survival: round-trip through JSON serialization preserves expectedLegacyServerPlan
+  const afterRefreshQueue: PendingSyncOperation[] = JSON.parse(
+    JSON.stringify(resolvedMissing.queue)
+  );
+  const hydrated = plannerReducer(createInitialPlannerState('unsupported'), {
+    type: 'HYDRATE_USER_DATA',
+    assignments: [],
+    todos: [],
+    studyPlan: localPlan,
+    studyPlanServerVersion: null,
+    studyPlanServerExists: true,
+    pomodoroStats: { completedSessions: 0, totalFocusMinutes: 0, lastSessionDate: '' },
+    syncQueue: afterRefreshQueue,
+  });
+  const hydratedOp = hydrated.syncQueue[0];
+  assert.ok(hydratedOp && hydratedOp.kind === 'study_plan_save');
+  assert.deepEqual(hydratedOp.expectedLegacyServerPlan, reviewedMissingPlan);
+
+  // 3) Cloud content unchanged -> save succeeds
+  const unchangedCommit = evaluateStudyPlanWrite({
+    serverExists: true,
+    serverUpdatedAt: undefined,
+    serverPlan: reviewedMissingPlan,
+    incomingPlan: hydratedOp.plan,
+    baseServerVersion: hydratedOp.baseServerVersion,
+    basePlanExists: hydratedOp.basePlanExists,
+    allowLegacyTimestampOverwrite: hydratedOp.allowLegacyTimestampOverwrite,
+    expectedLegacyServerPlan: hydratedOp.expectedLegacyServerPlan,
+  });
+  assert.equal(unchangedCommit.action, 'update');
+
+  // 4) Cloud content changed after review -> rejected with new conflict preserving BOTH versions
+  const changedAfterReview = evaluateStudyPlanWrite({
+    serverExists: true,
+    serverUpdatedAt: undefined,
+    serverPlan: otherDevicePlan,
+    incomingPlan: hydratedOp.plan,
+    baseServerVersion: hydratedOp.baseServerVersion,
+    basePlanExists: hydratedOp.basePlanExists,
+    allowLegacyTimestampOverwrite: hydratedOp.allowLegacyTimestampOverwrite,
+    expectedLegacyServerPlan: hydratedOp.expectedLegacyServerPlan,
+  });
+  assert.equal(changedAfterReview.action, 'conflict');
+  if (changedAfterReview.action === 'conflict') {
+    assert.equal(changedAfterReview.reason, 'missing-server-timestamp');
+    assert.equal(changedAfterReview.serverPlan?.summary, otherDevicePlan.summary);
+  }
+
+  // 5) Legacy doc with invalid updatedAt changed after review -> rejected
+  const invalidChanged = evaluateStudyPlanWrite({
+    serverExists: true,
+    serverUpdatedAt: 'corrupted-ts',
+    serverPlan: otherDevicePlan,
+    incomingPlan: localPlan,
+    baseServerVersion: null,
+    basePlanExists: true,
+    allowLegacyTimestampOverwrite: true,
+    expectedLegacyServerPlan: reviewedInvalidPlan,
+  });
+  assert.equal(invalidChanged.action, 'conflict');
+  if (invalidChanged.action === 'conflict') {
+    assert.equal(invalidChanged.reason, 'invalid-server-timestamp');
+    assert.equal(invalidChanged.serverPlan?.summary, otherDevicePlan.summary);
+  }
+
+  // 6) Legacy doc upgraded to a valid server timestamp after review -> rejected as version-mismatch
+  const upgradedToValidTs = evaluateStudyPlanWrite({
+    serverExists: true,
+    serverUpdatedAt: ts(1765800099, 0),
+    serverPlan: otherDevicePlan,
+    incomingPlan: localPlan,
+    baseServerVersion: null,
+    basePlanExists: true,
+    allowLegacyTimestampOverwrite: true,
+    expectedLegacyServerPlan: reviewedMissingPlan,
+  });
+  assert.equal(upgradedToValidTs.action, 'conflict');
+  if (upgradedToValidTs.action === 'conflict') {
+    assert.equal(upgradedToValidTs.reason, 'version-mismatch');
+    assert.equal(upgradedToValidTs.serverVersion, '1765800099.000000000');
+  }
+
+  // 7) Legacy doc deleted after review -> rejected as deleted-on-server
+  const deletedAfterReview = evaluateStudyPlanWrite({
+    serverExists: false,
+    serverUpdatedAt: undefined,
+    serverPlan: null,
+    incomingPlan: localPlan,
+    baseServerVersion: null,
+    basePlanExists: true,
+    allowLegacyTimestampOverwrite: true,
+    expectedLegacyServerPlan: reviewedMissingPlan,
+  });
+  assert.equal(deletedAfterReview.action, 'conflict');
+  if (deletedAfterReview.action === 'conflict') {
+    assert.equal(deletedAfterReview.reason, 'deleted-on-server');
+  }
+
+  // 8) Simulated transaction retry: attempt 1 matches reviewed snapshot, attempt 2 sees concurrent edit
+  const retryAttempts = [
+    { exists: true, updatedAt: 'bad-ts' as unknown, plan: reviewedInvalidPlan },
+    { exists: true, updatedAt: 'bad-ts' as unknown, plan: otherDevicePlan },
+  ];
+  const retryDecisions = retryAttempts.map((snap) =>
+    evaluateStudyPlanWrite({
+      serverExists: snap.exists,
+      serverUpdatedAt: snap.updatedAt,
+      serverPlan: snap.plan,
+      incomingPlan: localPlan,
+      baseServerVersion: null,
+      basePlanExists: true,
+      allowLegacyTimestampOverwrite: true,
+      expectedLegacyServerPlan: reviewedInvalidPlan,
+    }).action
+  );
+  assert.deepEqual(retryDecisions, ['update', 'conflict']);
+
+  // 9) Follow-up local save before sync preserves expectedLegacyServerPlan during coalescing
+  const coalesced = enqueueSyncOperation(resolvedMissing.queue, {
+    key: STUDY_PLAN_OP_KEY,
+    kind: 'study_plan_save',
+    plan: makePlan('LocalConfirmedV2'),
+    queuedAt: '2026-12-15T12:06:00.000Z',
+    baseServerVersion: null,
+    basePlanExists: true,
+  });
+  const coalescedOp = coalesced[0];
+  assert.ok(coalescedOp && coalescedOp.kind === 'study_plan_save');
+  assert.equal(coalescedOp.allowLegacyTimestampOverwrite, true);
+  assert.deepEqual(coalescedOp.expectedLegacyServerPlan, reviewedMissingPlan);
 });
 
 test('Issue 1 (simulation): transaction retry re-reads and detects concurrent modification on attempt 2', () => {
@@ -476,12 +679,35 @@ test('Issue 2: explicit resolution preserves discarded version for backup and bi
 /*  ISSUE 3 & ISSUE 4 – Controlled mock server tests (NO live Gemini calls)   */
 /* -------------------------------------------------------------------------- */
 
+const MOCK_VERIFIED_HEADERS = {
+  'Content-Type': 'application/json',
+  Authorization: 'Bearer mock-verified-student-token',
+};
+
+const defaultMockVerifier: FirebaseTokenVerifier = async (token) => {
+  if (token === 'mock-verified-student-token') {
+    return {
+      uid: 'verified_student_1',
+      email: 'student@example.edu',
+      email_verified: true,
+    };
+  }
+  const err = new Error('Invalid token');
+  (err as { code?: string }).code = 'auth/invalid-id-token';
+  throw err;
+};
+
 async function withMockServer(
   mockClient: GeminiClientLike | null,
   totalTimeoutMs: number,
-  fn: (baseUrl: string) => Promise<void>
+  fn: (baseUrl: string) => Promise<void>,
+  verifyIdToken: FirebaseTokenVerifier = defaultMockVerifier
 ) {
-  const app = createApp({ getClient: () => mockClient, totalTimeoutMs });
+  const app = createApp({
+    getClient: () => mockClient,
+    totalTimeoutMs,
+    verifyIdToken,
+  });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
@@ -520,7 +746,7 @@ test('Issue 3 (mock): successful response returns normalized 7-day plan', async 
   await withMockServer(mockClient, 500, async (baseUrl) => {
     const res = await fetch(`${baseUrl}/api/gemini/plan-week`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: MOCK_VERIFIED_HEADERS,
       body: JSON.stringify(SAMPLE_PLAN_BODY),
     });
     assert.equal(res.status, 200);
@@ -547,7 +773,7 @@ test('Issue 3 (mock): upstream 503, 504, timeout, auth error, and internal SDK e
     async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/gemini/plan-week`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: MOCK_VERIFIED_HEADERS,
         body: JSON.stringify(SAMPLE_PLAN_BODY),
       });
       assert.equal(res.status, 503);
@@ -574,7 +800,7 @@ test('Issue 3 (mock): upstream 503, 504, timeout, auth error, and internal SDK e
     async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/gemini/plan-week`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: MOCK_VERIFIED_HEADERS,
         body: JSON.stringify(SAMPLE_PLAN_BODY),
       });
       assert.equal(res.status, 504);
@@ -603,7 +829,7 @@ test('Issue 3 (mock): upstream 503, 504, timeout, auth error, and internal SDK e
     async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/gemini/plan-week`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: MOCK_VERIFIED_HEADERS,
         body: JSON.stringify(SAMPLE_PLAN_BODY),
       });
       assert.equal(res.status, 504);
@@ -627,7 +853,7 @@ test('Issue 3 (mock): upstream 503, 504, timeout, auth error, and internal SDK e
     async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/gemini/plan-week`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: MOCK_VERIFIED_HEADERS,
         body: JSON.stringify(SAMPLE_PLAN_BODY),
       });
       assert.equal(res.status, 500);
@@ -639,13 +865,14 @@ test('Issue 3 (mock): upstream 503, 504, timeout, auth error, and internal SDK e
     }
   );
 
-  // Secret redactor sanity check for server logs
+  // Secret redactor sanity check for server logs (including JWTs)
   const redacted = redactPotentialSecrets(
-    'Failed at https://example.com?key=abc123&x=1 AIzaSyTestKey123456789 Bearer tok_secret'
+    'Failed at https://example.com?key=abc123&x=1 AIzaSyTestKey123456789 Bearer tok_secret eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOiIxMjMifQ.signature'
   );
   assert.equal(redacted.includes('abc123'), false);
   assert.equal(redacted.includes('AIzaSyTestKey'), false);
   assert.equal(redacted.includes('tok_secret'), false);
+  assert.equal(redacted.includes('eyJhbGci'), false);
 
   // Auth error classification
   const authClassified = classifyGeminiError(
@@ -678,7 +905,7 @@ test('Issue 3 (mock): upstream 503, 504, timeout, auth error, and internal SDK e
     async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/gemini/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: MOCK_VERIFIED_HEADERS,
         body: JSON.stringify({
           studentName: 'Alex',
           messages: [{ role: 'user', text: 'Help me prioritize' }],
@@ -743,7 +970,7 @@ test('Issue 4: normalizeGeneratedStudyPlan and HTTP endpoint reject overflow wit
     async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/gemini/plan-week`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: MOCK_VERIFIED_HEADERS,
         body: JSON.stringify(SAMPLE_PLAN_BODY),
       });
       assert.equal(res.status, 422);
@@ -759,4 +986,226 @@ test('Issue 4: normalizeGeneratedStudyPlan and HTTP endpoint reject overflow wit
   assert.throws(() => validateReceivedStudyPlan(makePlan('ThreeTasks', 1, 3)), /maximum of 2/);
   assert.throws(() => validateReceivedStudyPlan({ summary: '', days: [] }), /any days/);
   assert.equal(validateReceivedStudyPlan(makePlan('SevenValid', 7, 2)).days.length, 7);
+});
+
+/* -------------------------------------------------------------------------- */
+/*  ISSUE 2 (Auth Pass) – Mocked Firebase ID-token auth on Gemini routes      */
+/* -------------------------------------------------------------------------- */
+
+test('Issue 2 (mock auth): both Gemini routes enforce Bearer ID-token verification, email_verified, safe errors, and verified UID precedence', async () => {
+  assert.equal(extractBearerToken(undefined), null);
+  assert.equal(extractBearerToken('Basic abc123'), null);
+  assert.equal(extractBearerToken('Bearer '), null);
+  assert.equal(extractBearerToken('Bearer two tokens'), null);
+  assert.equal(extractBearerToken('Bearer valid_tok.123'), 'valid_tok.123');
+
+  let geminiCalled = 0;
+  const mockGemini: GeminiClientLike = {
+    models: {
+      generateContent: async () => {
+        geminiCalled += 1;
+        return { text: JSON.stringify(makePlan('Authed', 1, 1)) };
+      },
+    },
+    chats: {
+      create: () => ({
+        sendMessage: async () => {
+          geminiCalled += 1;
+          return { text: 'Authenticated reply' };
+        },
+      }),
+    },
+  };
+
+  const mockVerifier: FirebaseTokenVerifier = async (token) => {
+    if (token === 'valid-verified') {
+      return {
+        uid: 'real_verified_uid',
+        email: 'verified@example.edu',
+        email_verified: true,
+      };
+    }
+    if (token === 'valid-unverified') {
+      return {
+        uid: 'unverified_uid',
+        email: 'unverified@example.edu',
+        email_verified: false,
+      };
+    }
+    if (token === 'expired-token') {
+      const err = new Error('Token expired eyJhbGciOiJ.secret.payload');
+      (err as { code?: string }).code = 'auth/id-token-expired';
+      throw err;
+    }
+    if (token === 'invalid-token') {
+      const err = new Error('Invalid signature');
+      (err as { code?: string }).code = 'auth/invalid-id-token';
+      throw err;
+    }
+    if (token === 'admin-crash') {
+      throw new Error('Admin SDK crash AIzaSySECRET eyJheader.eyJbody.sig stack trace');
+    }
+    throw new Error('Unexpected token');
+  };
+
+  const endpoints = [
+    { path: '/api/gemini/plan-week', body: SAMPLE_PLAN_BODY },
+    {
+      path: '/api/gemini/chat',
+      body: {
+        studentName: 'Alex',
+        uid: 'spoofed_attacker_uid',
+        email: 'attacker@evil.example',
+        role: 'admin',
+        messages: [{ role: 'user', text: 'Hello' }],
+        assignments: SAMPLE_PLAN_BODY.assignments,
+      },
+    },
+  ];
+
+  await withMockServer(mockGemini, 500, async (baseUrl) => {
+    for (const ep of endpoints) {
+      // Missing Authorization header -> 401
+      const missingRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(ep.body),
+      });
+      assert.equal(missingRes.status, 401);
+
+      // Malformed Bearer header -> 401
+      for (const badHeader of ['Basic abc', 'Bearer', 'Bearer a b']) {
+        const badRes = await fetch(`${baseUrl}${ep.path}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: badHeader,
+          },
+          body: JSON.stringify(ep.body),
+        });
+        assert.equal(badRes.status, 401);
+      }
+
+      // Invalid token -> 401
+      const invalidRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer invalid-token',
+        },
+        body: JSON.stringify(ep.body),
+      });
+      assert.equal(invalidRes.status, 401);
+      const invalidBody = (await invalidRes.json()) as { error: string; code: string };
+      assert.equal(invalidBody.code, 'invalid_token');
+
+      // Expired token -> 401 with code token_expired (no token leak)
+      const expiredRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer expired-token',
+        },
+        body: JSON.stringify(ep.body),
+      });
+      assert.equal(expiredRes.status, 401);
+      const expiredBody = (await expiredRes.json()) as { error: string; code: string };
+      assert.equal(expiredBody.code, 'token_expired');
+      assert.equal(expiredBody.error.includes('eyJ'), false);
+
+      // Unverified email -> 403
+      const unverifiedRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid-unverified',
+        },
+        body: JSON.stringify(ep.body),
+      });
+      assert.equal(unverifiedRes.status, 403);
+      const unverifiedBody = (await unverifiedRes.json()) as { error: string; code: string };
+      assert.equal(unverifiedBody.code, 'email_not_verified');
+
+      // Unexpected Firebase Admin error -> safe 500 with no secret/token/stack leak
+      const crashRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer admin-crash',
+        },
+        body: JSON.stringify(ep.body),
+      });
+      assert.equal(crashRes.status, 500);
+      const crashBody = (await crashRes.json()) as { error: string; code: string };
+      assert.equal(crashBody.code, 'auth_verification_error');
+      assert.equal(crashBody.error.includes('AIza'), false);
+      assert.equal(crashBody.error.includes('eyJ'), false);
+      assert.equal(crashBody.error.includes('stack'), false);
+      assert.equal(crashBody.error.includes('Admin SDK crash'), false);
+    }
+
+    // Gemini must NOT have been called for any rejected auth request above
+    assert.equal(geminiCalled, 0);
+
+    // Valid verified student token succeeds on both routes
+    const okPlanRes = await fetch(`${baseUrl}/api/gemini/plan-week`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-verified',
+      },
+      body: JSON.stringify({ ...SAMPLE_PLAN_BODY, uid: 'spoofed_uid' }),
+    });
+    assert.equal(okPlanRes.status, 200);
+
+    const okChatRes = await fetch(`${baseUrl}/api/gemini/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-verified',
+      },
+      body: JSON.stringify(endpoints[1].body),
+    });
+    assert.equal(okChatRes.status, 200);
+    assert.equal(geminiCalled, 2);
+  }, mockVerifier);
+
+  // Verify client-supplied uid NEVER overrides verified token UID in diagnostic logs
+  const loggedLines: string[] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    loggedLines.push(args.map((a) => String(a)).join(' '));
+  };
+  try {
+    await withMockServer(
+      {
+        models: {
+          generateContent: async () => {
+            throw new Error('Synthetic internal error');
+          },
+        },
+        chats: { create: () => ({ sendMessage: async () => ({ text: '' }) }) },
+      },
+      500,
+      async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/gemini/plan-week`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer valid-verified',
+          },
+          body: JSON.stringify({ ...SAMPLE_PLAN_BODY, uid: 'spoofed_attacker_uid' }),
+        });
+        assert.equal(res.status, 500);
+      },
+      mockVerifier
+    );
+  } finally {
+    console.error = origConsoleError;
+  }
+
+  const diagLog = loggedLines.find((line) => line.includes('gemini_request_error'));
+  assert.ok(diagLog);
+  assert.equal(diagLog.includes('real_verified_uid'), true);
+  assert.equal(diagLog.includes('spoofed_attacker_uid'), false);
 });
