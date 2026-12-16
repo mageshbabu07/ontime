@@ -412,7 +412,7 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
                     void handleManualCheckStatus();
                   }}
                   disabled={checkLoading}
-                  className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4F52E5] px-4 text-sm font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] disabled:opacity-60 transition-colors"
+                  className="flex min-h-[44px] h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4F52E5] px-4 text-sm font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                 >
                   <RefreshCw
                     className={`h-4 w-4 ${checkLoading ? 'animate-spin' : ''}`}
@@ -431,16 +431,16 @@ export const EmailVerificationPage: React.FC<EmailVerificationPageProps> = ({
                     void handleResendEmail();
                   }}
                   disabled={resendLoading}
-                  className="flex h-10 w-full items-center justify-center rounded-xl border border-[#DCE1FF] bg-[#F5F7FF] px-4 text-xs sm:text-sm font-semibold text-[#4346D9] hover:bg-[#ECEEFF] disabled:opacity-60 transition-colors"
+                  className="flex min-h-[44px] h-11 w-full items-center justify-center rounded-xl border border-[#DCE1FF] bg-[#F5F7FF] px-4 text-xs sm:text-sm font-semibold text-[#4346D9] hover:bg-[#ECEEFF] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                 >
-                  {resendLoading ? 'Sending Email...' : 'Resend Verification Email'}
+                  {resendLoading ? 'Resending Email...' : 'Resend Verification Email'}
                 </button>
               )}
 
               <button
                 type="button"
                 onClick={() => onBackToSignIn(verifiedEmail)}
-                className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#E2E8F0] bg-white px-4 text-xs sm:text-sm font-semibold text-[#374151] hover:bg-[#F9FAFB] transition-colors"
+                className="flex min-h-[44px] h-11 w-full items-center justify-center gap-2 rounded-xl border border-[#E2E8F0] bg-white px-4 text-xs sm:text-sm font-semibold text-[#374151] hover:bg-[#F9FAFB] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
               >
                 <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                 <span>Back to Sign In</span>

@@ -109,20 +109,32 @@ test('validateAssignmentForm accepts valid future assignment and allows past due
   assert.deepEqual(editOverdueErrors, {});
 });
 
-test('validateAuthForm validates login (email + password + CAPTCHA) and signup (name + email + password)', () => {
+test('validateAuthForm validates login (email + password + CAPTCHA) and signup (name + email + strong password + confirmation)', () => {
   const signupErrors = validateAuthForm('signup', {
     name: 'A',
     email: 'not-an-email',
     password: '123',
+    confirmPassword: '',
   });
   assert.equal(signupErrors.name, 'Name must be at least 2 characters.');
   assert.equal(signupErrors.email, 'Enter a valid email address.');
-  assert.equal(signupErrors.password, 'Password must be at least 6 characters.');
+  assert.match(signupErrors.password || '', /at least 8 characters/i);
+  assert.equal(signupErrors.confirmPassword, 'Please confirm your password.');
+
+  const weakSignup = validateAuthForm('signup', {
+    name: 'Jordan Kim',
+    email: 'jordan.kim@gmail.com',
+    password: 'password123',
+    confirmPassword: 'differentPassword1!',
+  });
+  assert.match(weakSignup.password || '', /uppercase, lowercase, a number, and a special character/i);
+  assert.equal(weakSignup.confirmPassword, 'Passwords do not match.');
 
   const validSignup = validateAuthForm('signup', {
     name: 'Jordan Kim',
     email: 'jordan.kim@gmail.com',
-    password: 'password123',
+    password: 'Study2026!Secure',
+    confirmPassword: 'Study2026!Secure',
   });
   assert.deepEqual(validSignup, {});
 

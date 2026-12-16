@@ -7,7 +7,11 @@ import type {
   DeadlineStatus,
   Priority,
 } from '../types';
-import { validateEmailAddress } from './auth';
+import {
+  validateEmailAddress,
+  validatePasswordConfirmation,
+  validateStrongPassword,
+} from './auth';
 import { generateSecureToken } from './random';
 
 // Validation bounds synchronized with firebase-blueprint.json & firestore.rules
@@ -206,7 +210,7 @@ export function validateAssignmentForm(
 }
 
 /**
- * Validates Sign In (email + password + CAPTCHA) and Register (full name + email + password + CAPTCHA) forms.
+ * Validates Sign In (email + password + CAPTCHA) and Register (full name + email + strong password + confirmation + CAPTCHA) forms.
  */
 export function validateAuthForm(
   mode: 'login' | 'signup',
@@ -214,6 +218,7 @@ export function validateAuthForm(
     name?: string;
     email: string;
     password: string;
+    confirmPassword?: string;
     captcha?: string;
   },
   options: { expectedCaptcha?: string } = {}
@@ -236,10 +241,24 @@ export function validateAuthForm(
     errors.email = emailError;
   }
 
-  if (!input.password) {
-    errors.password = 'Password is required.';
-  } else if (input.password.length < 6) {
-    errors.password = 'Password must be at least 6 characters.';
+  if (mode === 'signup') {
+    const passwordError = validateStrongPassword(input.password);
+    if (passwordError) {
+      errors.password = passwordError;
+    }
+    const confirmError = validatePasswordConfirmation(
+      input.password,
+      input.confirmPassword ?? ''
+    );
+    if (confirmError) {
+      errors.confirmPassword = confirmError;
+    }
+  } else {
+    if (!input.password) {
+      errors.password = 'Password is required.';
+    } else if (input.password.length < 6) {
+      errors.password = 'Password must be at least 6 characters.';
+    }
   }
 
   if (options.expectedCaptcha !== undefined) {
@@ -249,6 +268,28 @@ export function validateAuthForm(
     }
   }
 
+  return errors;
+}
+
+/**
+ * Validates the in-app password reset completion form.
+ */
+export function validateResetPasswordForm(input: {
+  password: string;
+  confirmPassword: string;
+}): Pick<AuthFormErrors, 'password' | 'confirmPassword'> {
+  const errors: Pick<AuthFormErrors, 'password' | 'confirmPassword'> = {};
+  const passwordError = validateStrongPassword(input.password);
+  if (passwordError) {
+    errors.password = passwordError;
+  }
+  const confirmError = validatePasswordConfirmation(
+    input.password,
+    input.confirmPassword
+  );
+  if (confirmError) {
+    errors.confirmPassword = confirmError;
+  }
   return errors;
 }
 

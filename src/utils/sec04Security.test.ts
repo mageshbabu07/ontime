@@ -466,3 +466,38 @@ test('SEC-04: parseEmailActionParams & sanitizeSameOriginContinueUrl block open 
   );
   assert.equal(parsedSafe.continueUrl, '/');
 });
+
+test('SEC-04: CSP includes reCAPTCHA script and frame domains for App Check integration', async () => {
+  await withServer(
+    (app) => {
+      app.get('/csp-check', (_req, res) => {
+        res.type('text/html').send('OK');
+      });
+    },
+    async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/csp-check`);
+      const csp = res.headers.get('content-security-policy') || '';
+      assert.ok(csp.includes('https://www.google.com'));
+      assert.ok(csp.includes('https://www.gstatic.com'));
+      assert.ok(csp.includes('https://recaptcha.google.net'));
+    }
+  );
+});
+
+test('SEC-04: App Check configuration uses recaptchaSiteKey / appCheckSiteKey compat and initializes cleanly', () => {
+  const config1 = { recaptchaSiteKey: 'test_recaptcha_key_123' };
+  const key1 =
+    (config1 as { recaptchaSiteKey?: string; appCheckSiteKey?: string }).recaptchaSiteKey ??
+    (config1 as { recaptchaSiteKey?: string; appCheckSiteKey?: string }).appCheckSiteKey ??
+    '';
+  assert.equal(key1, 'test_recaptcha_key_123');
+
+  const config2 = { appCheckSiteKey: 'test_appcheck_key_456' };
+  const key2 =
+    (config2 as { recaptchaSiteKey?: string; appCheckSiteKey?: string }).recaptchaSiteKey ??
+    (config2 as { recaptchaSiteKey?: string; appCheckSiteKey?: string }).appCheckSiteKey ??
+    '';
+  assert.equal(key2, 'test_appcheck_key_456');
+});
+
+

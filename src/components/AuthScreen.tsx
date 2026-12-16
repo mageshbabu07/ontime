@@ -14,7 +14,11 @@ import {
 } from 'lucide-react';
 import type { AuthFormErrors, StudentUser } from '../types';
 import { generateCaptchaText, validateAuthForm } from '../utils/assignments';
-import { formatFirebaseAuthError, validateEmailAddress } from '../utils/auth';
+import {
+  extractAuthErrorCode,
+  formatFirebaseAuthError,
+  validateEmailAddress,
+} from '../utils/auth';
 import {
   auth,
   checkEmailVerificationStatus,
@@ -27,11 +31,13 @@ import {
 } from '../firebase';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { OfflineBanner, PWAInstallButton } from './PWAInstallButton';
+import { PasswordStrengthIndicator } from './PasswordStrengthIndicator';
 import leaningWavingImg from '../assets/images/student_leaning_waving_1797256309568.jpg';
 
 interface AuthScreenProps {
   unverifiedEmail?: string | null;
   initialEmail?: string | null;
+  externalError?: string | null;
   onAuthenticated: (user: StudentUser) => void;
 }
 
@@ -262,10 +268,10 @@ const CaptchaField: React.FC<CaptchaFieldProps> = ({
         <span className="text-[10px] sm:text-[11px] text-[#6B7280]">Case-insensitive</span>
       </div>
 
-      <div className="mt-1 flex items-center gap-1.5 sm:gap-2">
+      <div className="mt-1 flex items-center gap-2">
         <div
           data-testid="captcha-challenge"
-          className="flex h-8 sm:h-10 flex-1 items-center justify-center overflow-hidden rounded-lg sm:rounded-xl border border-[#D8DCF6] bg-gradient-to-r from-[#F4F6FF] via-[#FAF8FF] to-[#FFF7E8] select-none"
+          className="flex h-11 flex-1 items-center justify-center overflow-hidden rounded-xl border border-[#D8DCF6] bg-gradient-to-r from-[#F4F6FF] via-[#FAF8FF] to-[#FFF7E8] select-none"
         >
           <svg
             viewBox="0 0 180 44"
@@ -330,15 +336,15 @@ const CaptchaField: React.FC<CaptchaFieldProps> = ({
           onClick={onRefresh}
           aria-label="Refresh CAPTCHA"
           title="Refresh CAPTCHA"
-          className="flex h-8 w-8 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-lg sm:rounded-xl border border-[#E2E8F0] bg-white text-[#4F52E5] hover:border-[#C7D2FE] hover:bg-[#F5F7FF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
+          className="flex min-h-[44px] min-w-[44px] h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#E2E8F0] bg-white text-[#4F52E5] hover:border-[#C7D2FE] hover:bg-[#F5F7FF] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
         >
-          <RefreshCw className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+          <RefreshCw className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
 
       <div className="relative mt-1.5">
         <ShieldCheck
-          className="pointer-events-none absolute left-2.5 sm:left-3.5 top-1/2 h-3.5 w-3.5 sm:h-4 sm:w-4 -translate-y-1/2 text-[#9CA3AF]"
+          className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
           aria-hidden="true"
         />
         <input
@@ -353,7 +359,7 @@ const CaptchaField: React.FC<CaptchaFieldProps> = ({
           autoCorrect="off"
           spellCheck={false}
           aria-invalid={Boolean(error)}
-          className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-3 text-xs sm:text-sm font-medium uppercase tracking-[0.16em] text-[#111827] placeholder:normal-case placeholder:tracking-normal placeholder:font-normal placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+          className={`block min-h-[44px] h-11 w-full rounded-xl border bg-white pl-10 pr-3 text-sm font-medium uppercase tracking-[0.16em] text-[#111827] placeholder:normal-case placeholder:tracking-normal placeholder:font-normal placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
             error
               ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
               : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
@@ -393,6 +399,7 @@ const GoogleIcon: React.FC = () => (
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   unverifiedEmail,
   initialEmail,
+  externalError,
   onAuthenticated,
 }) => {
   const isOnline = useOnlineStatus();
@@ -419,7 +426,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   });
 
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   const [showForgotPanel, setShowForgotPanel] = useState(false);
   const [resetEmail, setResetEmail] = useState('');
@@ -435,9 +444,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [verifyLoading, setVerifyLoading] = useState(false);
   const [resendLoading, setResendLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [googleRedirecting, setGoogleRedirecting] = useState(false);
 
   const [errors, setErrors] = useState<AuthFormErrors>({});
-  const [formError, setFormError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(() => externalError ?? null);
 
   useEffect(() => {
     if (unverifiedEmail) {
@@ -452,6 +462,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setEmail(initialEmail);
     }
   }, [initialEmail, unverifiedEmail]);
+
+  useEffect(() => {
+    if (externalError) {
+      setFormError(externalError);
+    }
+  }, [externalError]);
 
   // Automatically check Firebase email verification status when user returns to the page
   useEffect(() => {
@@ -512,12 +528,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);
+    setPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
+    setShowConfirmPassword(false);
     setErrors({});
     setFormError(null);
     setShowForgotPanel(false);
     setResetNotice(null);
     setVerifyNotice(null);
     setJustVerifiedStudent(null);
+    setGoogleRedirecting(false);
     setCaptchaChallenge(generateCaptchaText(5));
     setCaptchaInput('');
   };
@@ -566,7 +587,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
       onAuthenticated(result.student);
     } catch (error) {
-      setFormError(formatFirebaseAuthError(error));
+      setFormError(formatFirebaseAuthError(error, 'login'));
       regenerateCaptcha();
     } finally {
       setAuthLoading(false);
@@ -579,7 +600,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     const validation = validateAuthForm(
       'signup',
-      { name, email, password, captcha: captchaInput },
+      { name, email, password, confirmPassword, captcha: captchaInput },
       { expectedCaptcha: captchaChallenge }
     );
     setErrors(validation);
@@ -601,7 +622,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       );
       setMode('verify-email');
     } catch (error) {
-      setFormError(formatFirebaseAuthError(error));
+      setFormError(formatFirebaseAuthError(error, 'register'));
       regenerateCaptcha();
     } finally {
       setAuthLoading(false);
@@ -642,10 +663,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     try {
       await sendPasswordReset(resetEmail);
       setResetNotice(
-        `Password reset email sent to ${resetEmail.trim()}. Check your inbox to choose a new password.`
+        'If an account matches that email, a password reset link has been sent. Check your inbox to choose a new password.'
       );
     } catch (error) {
-      setFormError(formatFirebaseAuthError(error));
+      if (extractAuthErrorCode(error) === 'auth/user-not-found') {
+        setResetNotice(
+          'If an account matches that email, a password reset link has been sent. Check your inbox to choose a new password.'
+        );
+      } else {
+        setFormError(formatFirebaseAuthError(error, 'reset-password'));
+      }
     } finally {
       setResetLoading(false);
     }
@@ -733,6 +760,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   };
 
   const handleGoogleSignIn = async () => {
+    if (googleLoading || googleRedirecting) return;
     setFormError(null);
     if (!isOnline) {
       setFormError('Google sign-in requires an internet connection.');
@@ -740,21 +768,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
 
     setGoogleLoading(true);
+    let initiatingRedirect = false;
     try {
-      const googleUser = await signInWithGoogle();
-      if (!googleUser.emailVerified) {
-        setEmail(googleUser.email);
+      const outcome = await signInWithGoogle();
+      if (outcome.status === 'redirecting') {
+        initiatingRedirect = true;
+        setGoogleRedirecting(true);
+        return;
+      }
+      if (outcome.status === 'cancelled' || outcome.status === 'error') {
+        setFormError(outcome.message);
+        return;
+      }
+      if (outcome.status === 'unverified') {
+        setEmail(outcome.student.email);
         setVerifyNotice(
-          `Please verify ${googleUser.email || 'your email'} before entering the dashboard.`
+          `Please verify ${outcome.student.email || 'your email'} before entering the dashboard.`
         );
         setMode('verify-email');
         return;
       }
-      onAuthenticated(googleUser);
+      if (outcome.status === 'authenticated') {
+        onAuthenticated(outcome.student);
+      }
     } catch (error) {
-      setFormError(formatFirebaseAuthError(error));
+      setFormError(formatFirebaseAuthError(error, 'google'));
     } finally {
-      setGoogleLoading(false);
+      if (!initiatingRedirect) {
+        setGoogleLoading(false);
+      }
     }
   };
 
@@ -867,7 +909,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         placeholder="student@campus.edu"
                         autoComplete="email"
                         aria-invalid={Boolean(errors.email)}
-                        className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-2.5 sm:pr-3.5 text-xs sm:text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                        className={`block min-h-[44px] h-11 w-full rounded-xl border bg-white pl-9 sm:pl-10 pr-3 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
                           errors.email
                             ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
                             : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
@@ -875,7 +917,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       />
                     </div>
                     {errors.email && (
-                      <p role="alert" className="mt-1 text-[11px] sm:text-xs font-medium text-red-600">
+                      <p role="alert" className="mt-1 text-xs font-medium text-red-600">
                         {errors.email}
                       </p>
                     )}
@@ -891,7 +933,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     </label>
                     <div className="relative mt-1">
                       <Lock
-                        className="pointer-events-none absolute left-2.5 sm:left-3.5 top-1/2 h-3.5 w-3.5 sm:h-4 sm:w-4 -translate-y-1/2 text-[#9CA3AF]"
+                        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
                         aria-hidden="true"
                       />
                       <input
@@ -902,7 +944,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         placeholder="••••••••"
                         autoComplete="current-password"
                         aria-invalid={Boolean(errors.password)}
-                        className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-9 sm:pr-11 text-xs sm:text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                        className={`block min-h-[44px] h-11 w-full rounded-xl border bg-white pl-9 sm:pl-10 pr-11 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
                           errors.password
                             ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
                             : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
@@ -912,17 +954,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         type="button"
                         onClick={() => setShowPassword((prev) => !prev)}
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        className="absolute inset-y-0 right-0 flex w-9 sm:w-11 items-center justify-center rounded-r-lg sm:rounded-r-xl text-[#6B7280] hover:text-[#4F52E5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
+                        className="absolute inset-y-0 right-0 flex min-w-[44px] w-11 items-center justify-center rounded-r-xl text-[#6B7280] hover:text-[#4F52E5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                       >
                         {showPassword ? (
-                          <Eye className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+                          <Eye className="h-4 w-4" aria-hidden="true" />
                         ) : (
-                          <EyeOff className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+                          <EyeOff className="h-4 w-4" aria-hidden="true" />
                         )}
                       </button>
                     </div>
                     {errors.password && (
-                      <p role="alert" className="mt-1 text-[11px] sm:text-xs font-medium text-red-600">
+                      <p role="alert" className="mt-1 text-xs font-medium text-red-600">
                         {errors.password}
                       </p>
                     )}
@@ -944,14 +986,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   />
 
                   {/* Remember me & Forgot password */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-[13px]">
-                    <label className="inline-flex min-h-[26px] sm:min-h-[32px] items-center gap-1.5 sm:gap-2 cursor-pointer select-none text-[#4B5563] hover:text-[#111827] transition-colors">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-[13px]">
+                    <label className="inline-flex min-h-[44px] items-center gap-2 cursor-pointer select-none text-[#4B5563] hover:text-[#111827] transition-colors">
                       <input
                         id="remember-me"
                         type="checkbox"
                         checked={rememberMe}
                         onChange={(e) => setRememberMe(e.target.checked)}
-                        className="h-3.5 w-3.5 sm:h-4 sm:w-4 rounded border-[#CBD5E1] accent-[#4F52E5] focus:ring-[#4F52E5]"
+                        className="h-4 w-4 rounded border-[#CBD5E1] accent-[#4F52E5] focus:ring-[#4F52E5]"
                       />
                       <span>Remember me</span>
                     </label>
@@ -960,18 +1002,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       type="button"
                       onClick={handleForgotPasswordToggle}
                       aria-expanded={showForgotPanel}
-                      className="min-h-[26px] sm:min-h-[32px] font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1 whitespace-nowrap transition-colors"
+                      className="inline-flex min-h-[44px] items-center font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-2 whitespace-nowrap transition-colors"
                     >
                       Forgot password?
                     </button>
                   </div>
 
                   {showForgotPanel && (
-                    <div className="rounded-xl border border-[#DDE0FF] bg-[#F5F6FF] p-2.5 sm:p-3 text-[11px] sm:text-xs text-[#374151] space-y-2">
+                    <div className="rounded-xl border border-[#DDE0FF] bg-[#F5F6FF] p-3 text-xs text-[#374151] space-y-2.5">
                       <p className="font-semibold text-[#1E1B4B]">
                         Reset your password
                       </p>
-                      <div className="flex flex-col sm:flex-row gap-1.5 sm:gap-2">
+                      <div className="flex flex-col sm:flex-row gap-2">
                         <label htmlFor="reset-email" className="sr-only">
                           Reset email address
                         </label>
@@ -986,7 +1028,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                             }
                           }}
                           placeholder="Enter your email address"
-                          className="h-8 sm:h-9 flex-1 rounded-lg border border-[#CBD5E1] bg-white px-2.5 text-xs text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#4F52E5] focus:outline-none"
+                          className="min-h-[44px] h-11 flex-1 rounded-xl border border-[#CBD5E1] bg-white px-3 text-sm text-[#111827] placeholder:text-[#9CA3AF] focus:border-[#4F52E5] focus:outline-none focus:ring-2 focus:ring-[#4F52E5]/15"
                         />
                         <button
                           type="button"
@@ -994,18 +1036,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                             void handleSendPasswordReset();
                           }}
                           disabled={resetLoading}
-                          className="h-8 sm:h-9 rounded-lg bg-[#4F52E5] px-3 text-xs font-semibold text-white hover:bg-[#4346D9] disabled:opacity-60 transition-colors shrink-0 whitespace-nowrap"
+                          className="min-h-[44px] h-11 rounded-xl bg-[#4F52E5] px-4 text-xs sm:text-sm font-semibold text-white hover:bg-[#4346D9] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors shrink-0 whitespace-nowrap"
                         >
                           {resetLoading ? 'Sending...' : 'Send Reset Email'}
                         </button>
                       </div>
                       {errors.resetEmail && (
-                        <p role="alert" className="text-[11px] font-medium text-red-600">
+                        <p role="alert" className="text-xs font-medium text-red-600">
                           {errors.resetEmail}
                         </p>
                       )}
                       {resetNotice && (
-                        <p role="status" className="text-[11px] font-medium text-emerald-700">
+                        <p role="status" className="text-xs font-medium text-emerald-700">
                           {resetNotice}
                         </p>
                       )}
@@ -1016,16 +1058,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <button
                     type="submit"
                     disabled={authLoading}
-                    className="mt-0.5 h-9 sm:h-11 w-full rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
+                    className="mt-1 min-h-[44px] h-11 w-full rounded-xl bg-[#4F52E5] px-4 text-[14px] sm:text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
                   >
                     {authLoading ? 'Signing In...' : 'Sign In'}
                   </button>
                 </form>
 
                 {/* Google Sign-In */}
-                <div className="my-2.5 sm:my-3.5 flex items-center gap-2">
+                <div className="my-3 sm:my-3.5 flex items-center gap-2">
                   <div className="h-px flex-1 bg-[#E5E7EB]" />
-                  <span className="text-[10px] sm:text-[11px] text-[#6B7280]">or</span>
+                  <span className="text-[11px] text-[#6B7280]">or</span>
                   <div className="h-px flex-1 bg-[#E5E7EB]" />
                 </div>
 
@@ -1034,22 +1076,26 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   onClick={() => {
                     void handleGoogleSignIn();
                   }}
-                  disabled={googleLoading}
-                  className="flex h-9 sm:h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 transition-colors"
+                  disabled={googleLoading || googleRedirecting}
+                  className="flex min-h-[44px] h-11 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-xs sm:text-sm font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                 >
                   <GoogleIcon />
                   <span>
-                    {googleLoading ? 'Signing in with Google...' : 'Continue with Google'}
+                    {googleRedirecting
+                      ? 'Redirecting to Google...'
+                      : googleLoading
+                        ? 'Signing in with Google...'
+                        : 'Continue with Google'}
                   </span>
                 </button>
 
                 {/* Bottom Register Now Link */}
-                <p className="mt-2.5 sm:mt-4 text-center text-[11px] sm:text-[13px] text-[#4B5563]">
+                <p className="mt-2 sm:mt-3 text-center text-xs sm:text-[13px] text-[#4B5563]">
                   New student?{' '}
                   <button
                     type="button"
                     onClick={() => switchMode('register')}
-                    className="font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1 transition-colors"
+                    className="inline-flex min-h-[44px] items-center font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1.5 transition-colors"
                   >
                     Register Now
                   </button>
@@ -1093,7 +1139,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         placeholder="Jordan Kim"
                         autoComplete="name"
                         aria-invalid={Boolean(errors.name)}
-                        className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-2.5 sm:pr-3.5 text-xs sm:text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                        className={`block min-h-[44px] h-11 w-full rounded-xl border bg-white pl-9 sm:pl-10 pr-3 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
                           errors.name
                             ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
                             : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
@@ -1101,7 +1147,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       />
                     </div>
                     {errors.name && (
-                      <p role="alert" className="mt-1 text-[11px] sm:text-xs font-medium text-red-600">
+                      <p role="alert" className="mt-1 text-xs font-medium text-red-600">
                         {errors.name}
                       </p>
                     )}
@@ -1114,9 +1160,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     >
                       Student Email
                     </label>
-                    <div className="relative mt-0.5 sm:mt-1">
+                    <div className="relative mt-1">
                       <Mail
-                        className="pointer-events-none absolute left-2.5 sm:left-3.5 top-1/2 h-3.5 w-3.5 sm:h-4 sm:w-4 -translate-y-1/2 text-[#9CA3AF]"
+                        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
                         aria-hidden="true"
                       />
                       <input
@@ -1127,7 +1173,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         placeholder="student@campus.edu"
                         autoComplete="email"
                         aria-invalid={Boolean(errors.email)}
-                        className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-2.5 sm:pr-3.5 text-xs sm:text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                        className={`block min-h-[44px] h-11 w-full rounded-xl border bg-white pl-9 sm:pl-10 pr-3 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
                           errors.email
                             ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
                             : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
@@ -1135,7 +1181,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       />
                     </div>
                     {errors.email && (
-                      <p role="alert" className="mt-1 text-[11px] sm:text-xs font-medium text-red-600">
+                      <p role="alert" className="mt-1 text-xs font-medium text-red-600">
                         {errors.email}
                       </p>
                     )}
@@ -1148,20 +1194,26 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     >
                       Password
                     </label>
-                    <div className="relative mt-0.5 sm:mt-1">
+                    <div className="relative mt-1">
                       <Lock
-                        className="pointer-events-none absolute left-2.5 sm:left-3.5 top-1/2 h-3.5 w-3.5 sm:h-4 sm:w-4 -translate-y-1/2 text-[#9CA3AF]"
+                        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
                         aria-hidden="true"
                       />
                       <input
                         id="reg-password"
                         type={showPassword ? 'text' : 'password'}
                         value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="At least 6 characters"
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (errors.password) {
+                            setErrors((prev) => ({ ...prev, password: undefined }));
+                          }
+                        }}
+                        placeholder="8+ chars, upper, lower, number, symbol"
                         autoComplete="new-password"
                         aria-invalid={Boolean(errors.password)}
-                        className={`block h-8 sm:h-10 w-full rounded-lg sm:rounded-xl border bg-white pl-8 sm:pl-10 pr-9 sm:pr-11 text-xs sm:text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                        aria-describedby="reg-password-policy"
+                        className={`block min-h-[44px] h-11 w-full rounded-xl border bg-white pl-9 sm:pl-10 pr-11 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
                           errors.password
                             ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
                             : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
@@ -1171,18 +1223,80 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         type="button"
                         onClick={() => setShowPassword((prev) => !prev)}
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        className="absolute inset-y-0 right-0 flex w-9 sm:w-11 items-center justify-center rounded-r-lg sm:rounded-r-xl text-[#6B7280] hover:text-[#4F52E5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
+                        className="absolute inset-y-0 right-0 flex min-w-[44px] w-11 items-center justify-center rounded-r-xl text-[#6B7280] hover:text-[#4F52E5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                       >
                         {showPassword ? (
-                          <Eye className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+                          <Eye className="h-4 w-4" aria-hidden="true" />
                         ) : (
-                          <EyeOff className="h-3.5 w-3.5 sm:h-4 sm:w-4" aria-hidden="true" />
+                          <EyeOff className="h-4 w-4" aria-hidden="true" />
                         )}
                       </button>
                     </div>
                     {errors.password && (
-                      <p role="alert" className="mt-1 text-[11px] sm:text-xs font-medium text-red-600">
+                      <p role="alert" className="mt-1 text-xs font-medium text-red-600">
                         {errors.password}
+                      </p>
+                    )}
+                    <PasswordStrengthIndicator
+                      password={password}
+                      id="reg-password-policy"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reg-confirm-password"
+                      className="block text-[11px] sm:text-[13px] font-semibold text-[#111827]"
+                    >
+                      Confirm Password
+                    </label>
+                    <div className="relative mt-1">
+                      <Lock
+                        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9CA3AF]"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="reg-confirm-password"
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        value={confirmPassword}
+                        onChange={(e) => {
+                          setConfirmPassword(e.target.value);
+                          if (errors.confirmPassword) {
+                            setErrors((prev) => ({
+                              ...prev,
+                              confirmPassword: undefined,
+                            }));
+                          }
+                        }}
+                        placeholder="Re-enter your password"
+                        autoComplete="new-password"
+                        aria-invalid={Boolean(errors.confirmPassword)}
+                        className={`block min-h-[44px] h-11 w-full rounded-xl border bg-white pl-9 sm:pl-10 pr-11 text-sm text-[#111827] placeholder:text-[#9CA3AF] transition-all duration-200 focus:outline-none focus:ring-4 ${
+                          errors.confirmPassword
+                            ? 'border-red-400 focus:border-red-500 focus:ring-red-500/10'
+                            : 'border-[#E2E8F0] hover:border-[#CBD5E1] focus:border-[#4F52E5] focus:ring-[#4F52E5]/12'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword((prev) => !prev)}
+                        aria-label={
+                          showConfirmPassword
+                            ? 'Hide confirmation password'
+                            : 'Show confirmation password'
+                        }
+                        className="absolute inset-y-0 right-0 flex min-w-[44px] w-11 items-center justify-center rounded-r-xl text-[#6B7280] hover:text-[#4F52E5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
+                      >
+                        {showConfirmPassword ? (
+                          <Eye className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <EyeOff className="h-4 w-4" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                    {errors.confirmPassword && (
+                      <p role="alert" className="mt-1 text-xs font-medium text-red-600">
+                        {errors.confirmPassword}
                       </p>
                     )}
                   </div>
@@ -1205,15 +1319,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   <button
                     type="submit"
                     disabled={authLoading}
-                    className="mt-0.5 h-9 sm:h-11 w-full rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
+                    className="mt-1 min-h-[44px] h-11 w-full rounded-xl bg-[#4F52E5] px-4 text-[14px] sm:text-[15px] font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] active:scale-[0.99] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] focus-visible:ring-offset-2 transition-all duration-200"
                   >
                     {authLoading ? 'Creating Account...' : 'Continue to Email Verification'}
                   </button>
                 </form>
 
-                <div className="my-2.5 sm:my-3.5 flex items-center gap-2">
+                <div className="my-3 flex items-center gap-2">
                   <div className="h-px flex-1 bg-[#E5E7EB]" />
-                  <span className="text-[10px] sm:text-[11px] text-[#6B7280]">or</span>
+                  <span className="text-[11px] text-[#6B7280]">or</span>
                   <div className="h-px flex-1 bg-[#E5E7EB]" />
                 </div>
 
@@ -1222,21 +1336,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   onClick={() => {
                     void handleGoogleSignIn();
                   }}
-                  disabled={googleLoading}
-                  className="flex h-9 sm:h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 transition-colors"
+                  disabled={googleLoading || googleRedirecting}
+                  className="flex min-h-[44px] h-11 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-xs sm:text-sm font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                 >
                   <GoogleIcon />
                   <span>
-                    {googleLoading ? 'Signing in with Google...' : 'Continue with Google'}
+                    {googleRedirecting
+                      ? 'Redirecting to Google...'
+                      : googleLoading
+                        ? 'Signing in with Google...'
+                        : 'Continue with Google'}
                   </span>
                 </button>
 
-                <p className="mt-2.5 sm:mt-4 text-center text-[11px] sm:text-[13px] text-[#4B5563]">
+                <p className="mt-2 sm:mt-3 text-center text-xs sm:text-[13px] text-[#4B5563]">
                   Already have an account?{' '}
                   <button
                     type="button"
                     onClick={() => switchMode('login')}
-                    className="font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1 transition-colors"
+                    className="inline-flex min-h-[44px] items-center font-semibold text-[#4346D9] hover:text-[#3730A3] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1.5 transition-colors"
                   >
                     Sign In
                   </button>
@@ -1270,7 +1388,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <button
                   type="button"
                   onClick={() => onAuthenticated(justVerifiedStudent)}
-                  className="mt-5 flex h-10 sm:h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-sm font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] transition-colors"
+                  className="mt-5 flex min-h-[44px] h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4F52E5] px-4 text-sm font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                 >
                   <span>Continue to ONTIME</span>
                 </button>
@@ -1283,24 +1401,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   onClick={() => {
                     void handleBackFromVerification();
                   }}
-                  className="inline-flex min-h-[28px] items-center gap-1.5 text-[11px] sm:text-xs font-medium text-[#6B7280] hover:text-[#111827] transition-colors"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 text-xs font-medium text-[#6B7280] hover:text-[#111827] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] rounded px-1 transition-colors"
                 >
-                  <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                   <span>Back to Sign In</span>
                 </button>
 
                 {formError && (
                   <div
                     role="alert"
-                    className="mt-2.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] sm:text-xs font-medium text-red-800"
+                    className="mt-2.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800"
                   >
                     {formError}
                   </div>
                 )}
 
-                <div className="mt-2.5 rounded-xl border border-[#DCE1FF] bg-[#F5F7FF] p-3 sm:p-4 space-y-2">
+                <div className="mt-2.5 rounded-xl border border-[#DCE1FF] bg-[#F5F7FF] p-3.5 sm:p-4 space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-[11px] sm:text-xs font-semibold text-[#4346D9]">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#4346D9]">
                       <Mail className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       <span>Email Verification</span>
                     </span>
@@ -1313,28 +1431,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     {targetEmail || 'Pending student email'}
                   </p>
 
-                  <p className="text-[11px] sm:text-xs text-[#4B5563] leading-relaxed">
+                  <p className="text-xs text-[#4B5563] leading-relaxed">
                     We sent a verification link to your inbox. Open the link to verify your email—we also check automatically when you return here.
                   </p>
 
                   {verifyNotice && (
                     <p
                       role="status"
-                      className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800"
+                      className="rounded-lg bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 text-xs font-medium text-emerald-800"
                     >
                       {verifyNotice}
                     </p>
                   )}
                 </div>
 
-                <div className="mt-3 space-y-2">
+                <div className="mt-3 space-y-2.5">
                   <button
                     type="button"
                     onClick={() => {
                       void handleCheckVerificationStatus();
                     }}
                     disabled={verifyLoading}
-                    className="flex h-9 sm:h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4F52E5] px-4 text-[13px] sm:text-sm font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] disabled:opacity-60 transition-colors"
+                    className="flex min-h-[44px] h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4F52E5] px-4 text-sm font-semibold text-white shadow-[0_10px_24px_rgba(79,82,229,0.28)] hover:bg-[#4346D9] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                   >
                     <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                     <span>
@@ -1348,15 +1466,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       void handleResendVerification();
                     }}
                     disabled={resendLoading}
-                    className="flex h-8 sm:h-9 w-full items-center justify-center rounded-xl border border-[#E2E8F0] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#374151] hover:bg-[#F9FAFB] disabled:opacity-60 transition-colors"
+                    className="flex min-h-[44px] h-11 w-full items-center justify-center rounded-xl border border-[#E2E8F0] bg-white px-3 text-xs sm:text-sm font-semibold text-[#374151] hover:bg-[#F9FAFB] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                   >
                     {resendLoading ? 'Resending Email...' : 'Resend Verification Email'}
                   </button>
                 </div>
 
-                <div className="my-2.5 flex items-center gap-2">
+                <div className="my-3 flex items-center gap-2">
                   <div className="h-px flex-1 bg-[#E5E7EB]" />
-                  <span className="text-[10px] sm:text-[11px] text-[#6B7280]">
+                  <span className="text-[11px] text-[#6B7280]">
                     or sign in with Google
                   </span>
                   <div className="h-px flex-1 bg-[#E5E7EB]" />
@@ -1367,12 +1485,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   onClick={() => {
                     void handleGoogleSignIn();
                   }}
-                  disabled={googleLoading}
-                  className="flex h-9 sm:h-10 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-[11px] sm:text-xs font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 transition-colors"
+                  disabled={googleLoading || googleRedirecting}
+                  className="flex min-h-[44px] h-11 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E7EB] bg-white px-3 text-xs sm:text-sm font-semibold text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#4F52E5] transition-colors"
                 >
                   <GoogleIcon />
                   <span>
-                    {googleLoading ? 'Signing in with Google...' : 'Continue with Google'}
+                    {googleRedirecting
+                      ? 'Redirecting to Google...'
+                      : googleLoading
+                        ? 'Signing in with Google...'
+                        : 'Continue with Google'}
                   </span>
                 </button>
               </>

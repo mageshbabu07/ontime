@@ -3,16 +3,20 @@ import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
 import {
   applyActionCode,
   checkActionCode,
+  confirmPasswordReset,
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   reload,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
+  verifyPasswordResetCode,
   type User,
 } from 'firebase/auth';
 import {
@@ -51,9 +55,14 @@ import {
 } from './utils/assignments';
 import {
   AUTH_EMAIL_MAX_LENGTH,
+  buildPasswordResetActionCodeSettings,
   buildVerificationActionCodeSettings,
+  executeGooglePopupFlow,
+  executeGoogleRedirectResultFlow,
   formatActionCodeError,
   toStudentUser,
+  validateStrongPassword,
+  type GoogleAuthOutcome,
 } from './utils/auth';
 import {
   STUDY_PLAN_MAX_DAYS,
@@ -70,34 +79,47 @@ export {
   STUDY_PLAN_MAX_TASKS_PER_DAY,
   StudyPlanConflictError,
   isStudyPlanConflictError,
+  type GoogleAuthOutcome,
 };
 
 const app = initializeApp(firebaseConfig);
+
+let appCheckInitialized = false;
+
+// Initialize Firebase App Check immediately after app initialization and BEFORE Firestore / Auth
+try {
+  const cfg = firebaseConfig as { recaptchaSiteKey?: string; appCheckSiteKey?: string; appCheckDebugToken?: string };
+  const recaptchaSiteKey = (cfg.recaptchaSiteKey ?? cfg.appCheckSiteKey ?? '').trim();
+
+  if (typeof window !== 'undefined' && !appCheckInitialized) {
+    const isDev = process.env.NODE_ENV === 'development' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    if (isDev) {
+      try {
+        (window as unknown as { FIREBASE_APPCHECK_DEBUG_TOKEN?: boolean | string }).FIREBASE_APPCHECK_DEBUG_TOKEN =
+          cfg.appCheckDebugToken ?? true;
+      } catch {
+        // Ignore debug token assignment errors
+      }
+    }
+
+    if (recaptchaSiteKey) {
+      initializeAppCheck(app, {
+        provider: new ReCaptchaV3Provider(recaptchaSiteKey),
+        isTokenAutoRefreshEnabled: true,
+      });
+      appCheckInitialized = true;
+    }
+  }
+} catch (error) {
+  if (error instanceof Error && !/missing|site key/i.test(error.message)) {
+    console.warn('App Check initialization notice:', error.message);
+  }
+}
+
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
-
-// Enable App Check debug token in local development / localhost
-if (typeof window !== 'undefined' && (process.env.NODE_ENV === 'development' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
-  try {
-    (window as unknown as { FIREBASE_APPCHECK_DEBUG_TOKEN?: boolean | string }).FIREBASE_APPCHECK_DEBUG_TOKEN =
-      (firebaseConfig as { appCheckDebugToken?: string }).appCheckDebugToken ?? true;
-  } catch {
-    // Ignore debug token assignment errors
-  }
-}
-
-try {
-  const appCheckSiteKey = (firebaseConfig as { appCheckSiteKey?: string }).appCheckSiteKey;
-  if (appCheckSiteKey && typeof window !== 'undefined') {
-    initializeAppCheck(app, {
-      provider: new ReCaptchaV3Provider(appCheckSiteKey),
-      isTokenAutoRefreshEnabled: true,
-    });
-  }
-} catch {
-  // App Check initialization failure is non-blocking (enforcement disabled in console)
-}
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export enum OperationType {
   CREATE = 'create',
@@ -135,17 +157,8 @@ export function handleFirestoreError(
   throw err;
 }
 
-async function testConnection() {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-void testConnection();
+// Startup probe removed: firestore.rules enforces default-deny on unauthenticated paths
+// and verified sessions initialize connectivity via authenticated user profile reads.
 
 const ensuredProfileUids = new Set<string>();
 const inFlightProfileEnsure = new Map<string, Promise<void>>();
@@ -404,26 +417,139 @@ export async function processEmailVerificationCode(
   }
 }
 
+export type PasswordResetCodeCheckResult =
+  | { status: 'ready'; email: string | null }
+  | { status: 'expired' | 'invalid' | 'error'; message: string };
+
 /**
- * Sends a Firebase password reset email.
+ * Validates a Firebase password reset `oobCode` using verifyPasswordResetCode
+ * before allowing the user to submit a new password. Never logs reset codes.
  */
-export async function sendPasswordReset(email: string): Promise<void> {
-  await sendPasswordResetEmail(auth, email.trim());
+export async function validatePasswordResetOobCode(
+  oobCode: string
+): Promise<PasswordResetCodeCheckResult> {
+  const cleanCode = oobCode.trim();
+  if (!cleanCode) {
+    return {
+      status: 'invalid',
+      message: 'Missing password reset code. Please use the reset link from your email.',
+    };
+  }
+
+  try {
+    const email = await verifyPasswordResetCode(auth, cleanCode);
+    return {
+      status: 'ready',
+      email: email || null,
+    };
+  } catch (error) {
+    const classified = formatActionCodeError(error, 'reset-password');
+    return {
+      status:
+        classified.kind === 'expired'
+          ? 'expired'
+          : classified.kind === 'invalid'
+            ? 'invalid'
+            : 'error',
+      message: classified.message,
+    };
+  }
 }
 
-export async function signInWithGoogle(): Promise<StudentUser> {
-  const result = await signInWithPopup(auth, googleProvider);
-  const user = result.user;
-  const targetUid = user.uid;
-  await user.getIdToken(true);
-  if (auth.currentUser?.uid !== targetUid) {
-    throw new Error('Authentication session changed during sign-in. Please try again.');
+/**
+ * Re-validates the reset code and applies the new password with confirmPasswordReset.
+ * Never logs the reset code or password.
+ */
+export async function completePasswordReset(
+  oobCode: string,
+  newPassword: string
+): Promise<void> {
+  const cleanCode = oobCode.trim();
+  if (!cleanCode) {
+    throw new Error('Missing password reset code. Please request a new reset link.');
   }
-  const student = buildStudentUser(user);
-  if (user.emailVerified) {
-    await ensureUserProfileDoc(student);
+  const policyError = validateStrongPassword(newPassword);
+  if (policyError) {
+    throw new Error(policyError);
   }
-  return student;
+
+  await verifyPasswordResetCode(auth, cleanCode);
+  await confirmPasswordReset(auth, cleanCode, newPassword);
+}
+
+/**
+ * Sends a Firebase password reset email targeting ONTIME's in-app /reset-password route,
+ * falling back to default reset email only if the current preview domain is not yet allowlisted.
+ */
+export async function sendPasswordReset(email: string): Promise<void> {
+  const cleanEmail = email.trim();
+  const actionCodeSettings = buildPasswordResetActionCodeSettings();
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail, actionCodeSettings);
+  } catch (error) {
+    const code = getFirebaseErrorCode(error);
+    if (
+      code === 'auth/unauthorized-continue-uri' ||
+      code === 'auth/invalid-continue-uri' ||
+      code === 'auth/missing-continue-uri'
+    ) {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      return;
+    }
+    throw error;
+  }
+}
+
+let googleRedirectResultPromise: Promise<GoogleAuthOutcome> | null = null;
+let googleSignInInFlight = false;
+
+/**
+ * Consumes any pending Google sign-in redirect result at most once per page session,
+ * preventing duplicate authentication processing on re-mounts.
+ */
+export function consumeGoogleRedirectResult(): Promise<GoogleAuthOutcome> {
+  if (googleRedirectResultPromise) {
+    return googleRedirectResultPromise;
+  }
+  googleRedirectResultPromise = executeGoogleRedirectResultFlow({
+    getRedirectResult: () => getRedirectResult(auth),
+    getCurrentUserUid: () => auth.currentUser?.uid ?? null,
+    refreshIdToken: async (user) => {
+      await user.getIdToken(true);
+    },
+    ensureProfile: async (student) => {
+      await ensureUserProfileDoc(student).catch(() => {
+        // Offline or transient failure tolerance; App.tsx also ensures on verified auth state
+      });
+    },
+  });
+  return googleRedirectResultPromise;
+}
+
+/**
+ * Signs in with Google via popup (`prompt: select_account`), automatically falling back
+ * to `signInWithRedirect` when popups are blocked by the browser.
+ */
+export async function signInWithGoogle(): Promise<GoogleAuthOutcome> {
+  if (googleSignInInFlight) {
+    return { status: 'redirecting' };
+  }
+  googleSignInInFlight = true;
+  try {
+    return await executeGooglePopupFlow({
+      signInWithPopup: () => signInWithPopup(auth, googleProvider),
+      signInWithRedirect: () => signInWithRedirect(auth, googleProvider),
+      getCurrentUserUid: () => auth.currentUser?.uid ?? null,
+      refreshIdToken: async (user) => {
+        await user.getIdToken(true);
+      },
+      ensureProfile: async (student) => {
+        await ensureUserProfileDoc(student);
+      },
+    });
+  } finally {
+    googleSignInInFlight = false;
+  }
 }
 
 export async function signOutFirebase(): Promise<void> {

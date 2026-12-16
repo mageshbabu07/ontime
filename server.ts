@@ -575,8 +575,8 @@ export interface CreateAppOptions {
 
 export function buildContentSecurityPolicy(isProduction: boolean): string {
   const scriptSrc = isProduction
-    ? "'self' https://apis.google.com https://www.gstatic.com"
-    : "'self' 'unsafe-inline' https://apis.google.com https://www.gstatic.com";
+    ? "'self' https://apis.google.com https://www.gstatic.com https://www.google.com"
+    : "'self' 'unsafe-inline' https://apis.google.com https://www.gstatic.com https://www.google.com";
   const connectSrc = isProduction
     ? "'self' https://*.googleapis.com https://*.firebaseapp.com https://*.firebaseio.com https://accounts.google.com https://www.gstatic.com wss://*.firebaseio.com"
     : "'self' https://*.googleapis.com https://*.firebaseapp.com https://*.firebaseio.com https://accounts.google.com https://www.gstatic.com wss://*.firebaseio.com ws: wss:";
@@ -591,7 +591,7 @@ export function buildContentSecurityPolicy(isProduction: boolean): string {
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob: https:",
     `connect-src ${connectSrc}`,
-    "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
+    "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com https://www.google.com https://recaptcha.google.net",
     "worker-src 'self' blob:",
     "manifest-src 'self'",
   ].join('; ');

@@ -18,12 +18,17 @@ import { onAuthStateChanged } from 'firebase/auth';
 import {
   auth,
   buildStudentUser,
+  consumeGoogleRedirectResult,
   ensureUserProfileDoc,
   notifyAuthSessionChanged,
   signOutFirebase,
 } from './firebase';
 import type { ActiveTab, AssignmentFilter, StudentUser } from './types';
-import { VERIFY_EMAIL_PATH, parseEmailActionParams } from './utils/auth';
+import {
+  RESET_PASSWORD_PATH,
+  VERIFY_EMAIL_PATH,
+  parseEmailActionParams,
+} from './utils/auth';
 import {
   AUTH_BROADCAST_CHANNEL_NAME,
   isCrossTabUidMismatch,
@@ -34,6 +39,7 @@ import { clearUserLocalStorageOnLogout } from './utils/storage';
 import { PlannerProvider, usePlanner } from './context/PlannerContext';
 import { AuthScreen } from './components/AuthScreen';
 import { EmailVerificationPage } from './components/EmailVerificationPage';
+import { ResetPasswordPage } from './components/ResetPasswordPage';
 import { AssignmentCard } from './components/AssignmentCard';
 import { AssignmentFormModal } from './components/AssignmentFormModal';
 import { OverviewPerformanceSection } from './components/OverviewPerformanceSection';
@@ -673,10 +679,18 @@ export default function App() {
   const [authEpoch, setAuthEpoch] = useState(0);
   const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
   const [prefillAuthEmail, setPrefillAuthEmail] = useState<string | null>(null);
+  const [externalAuthError, setExternalAuthError] = useState<string | null>(null);
+  const [googleRedirectChecking, setGoogleRedirectChecking] = useState(true);
   const [emailActionParams, setEmailActionParams] = useState(() =>
     typeof window !== 'undefined'
       ? parseEmailActionParams(window.location.pathname, window.location.search)
-      : { isVerifyRoute: false, mode: null, oobCode: null, continueUrl: null }
+      : {
+          isVerifyRoute: false,
+          isResetPasswordRoute: false,
+          mode: null,
+          oobCode: null,
+          continueUrl: null,
+        }
   );
 
   const authEpochRef = useRef(0);
@@ -732,14 +746,52 @@ export default function App() {
     }
   }, []);
 
-  // Scrub sensitive single-use verification action params (oobCode, apiKey, continueUrl) from URL history
+  // Scrub sensitive single-use action params (oobCode, apiKey, continueUrl, mode) from URL history
   useEffect(() => {
-    if (typeof window === 'undefined' || !emailActionParams.isVerifyRoute) return;
+    if (typeof window === 'undefined') return;
+    if (!emailActionParams.isVerifyRoute && !emailActionParams.isResetPasswordRoute) return;
     const params = new URLSearchParams(window.location.search);
-    if (params.has('oobCode') || params.has('apiKey') || params.has('continueUrl')) {
-      window.history.replaceState({}, '', VERIFY_EMAIL_PATH);
+    if (
+      params.has('oobCode') ||
+      params.has('apiKey') ||
+      params.has('continueUrl') ||
+      params.has('mode')
+    ) {
+      const cleanPath = emailActionParams.isResetPasswordRoute
+        ? RESET_PASSWORD_PATH
+        : VERIFY_EMAIL_PATH;
+      window.history.replaceState({}, '', cleanPath);
     }
-  }, [emailActionParams.isVerifyRoute]);
+  }, [emailActionParams.isVerifyRoute, emailActionParams.isResetPasswordRoute]);
+
+  // Process any pending Google redirect result once per session load without duplicate processing
+  useEffect(() => {
+    let active = true;
+    const originEpoch = authEpochRef.current;
+
+    void consumeGoogleRedirectResult()
+      .then((outcome) => {
+        if (!active || authEpochRef.current !== originEpoch) return;
+        if (outcome.status === 'authenticated') {
+          setExternalAuthError(null);
+          handleAuthenticated(outcome.student);
+        } else if (outcome.status === 'unverified') {
+          setExternalAuthError(null);
+          setUnverifiedEmail(outcome.student.email || null);
+        } else if (outcome.status === 'cancelled' || outcome.status === 'error') {
+          setExternalAuthError(outcome.message);
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setGoogleRedirectChecking(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Cross-tab auth reconciliation via BroadcastChannel + storage event listener
   // (keeps default Firebase persistence unchanged while immediately isolating stale tabs)
@@ -946,13 +998,14 @@ export default function App() {
     }
     setEmailActionParams({
       isVerifyRoute: false,
+      isResetPasswordRoute: false,
       mode: null,
       oobCode: null,
       continueUrl: null,
     });
   };
 
-  if (!firebaseAuthReady) {
+  if (!firebaseAuthReady || googleRedirectChecking) {
     return (
       <div className="bg-login-pastel min-h-screen flex items-center justify-center p-6">
         <div className="flex flex-col items-center gap-3 rounded-2xl bg-white/95 px-8 py-6 shadow-[0_20px_50px_rgba(79,82,229,0.12)]">
@@ -966,6 +1019,19 @@ export default function App() {
           </p>
         </div>
       </div>
+    );
+  }
+
+  if (emailActionParams.isResetPasswordRoute) {
+    return (
+      <ResetPasswordPage
+        oobCode={emailActionParams.oobCode}
+        onBackToSignIn={(prefillEmail) => {
+          clearEmailActionRoute();
+          setExternalAuthError(null);
+          setPrefillAuthEmail(prefillEmail ?? null);
+        }}
+      />
     );
   }
 
@@ -998,7 +1064,11 @@ export default function App() {
       <AuthScreen
         unverifiedEmail={unverifiedEmail}
         initialEmail={prefillAuthEmail}
-        onAuthenticated={handleAuthenticated}
+        externalError={externalAuthError}
+        onAuthenticated={(authedUser) => {
+          setExternalAuthError(null);
+          handleAuthenticated(authedUser);
+        }}
       />
     );
   }
