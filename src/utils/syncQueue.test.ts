@@ -138,15 +138,19 @@ test('markOperationFailed, clearOperationErrors, and getSyncStatusSummary track 
   assert.deepEqual(getSyncStatusSummary(queue, false), {
     pendingCount: 1,
     failedCount: 1,
+    conflictCount: 0,
     isSyncing: false,
     lastError: 'Permission denied',
+    studyPlanConflict: null,
   });
 
   queue = clearOperationErrors(queue);
   assert.deepEqual(getSyncStatusSummary(queue, true), {
     pendingCount: 1,
     failedCount: 0,
+    conflictCount: 0,
     isSyncing: true,
     lastError: null,
+    studyPlanConflict: null,
   });
 });

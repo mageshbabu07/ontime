@@ -146,6 +146,53 @@ export function saveLocalStudyPlan(
   writeJson(`${STUDY_PLAN_PREFIX}${userId}`, plan);
 }
 
+export interface StoredStudyPlanMeta {
+  serverVersion: string | null;
+  serverExists: boolean | undefined;
+}
+
+const STUDY_PLAN_META_PREFIX = 'sat_study_plan_meta_v1_';
+const STUDY_PLAN_BACKUP_PREFIX = 'sat_study_plan_backup_v1_';
+
+export function loadStudyPlanMeta(userId: string): StoredStudyPlanMeta {
+  return readJson<StoredStudyPlanMeta>(`${STUDY_PLAN_META_PREFIX}${userId}`, {
+    serverVersion: null,
+    serverExists: undefined,
+  });
+}
+
+export function saveStudyPlanMeta(
+  userId: string,
+  meta: StoredStudyPlanMeta
+): void {
+  writeJson(`${STUDY_PLAN_META_PREFIX}${userId}`, meta);
+}
+
+export interface StoredStudyPlanConflictBackup {
+  savedAt: string;
+  resolution: 'keep_local' | 'keep_server';
+  keptPlan: StudyPlanResponse | null;
+  discardedPlans: StudyPlanResponse[];
+}
+
+export function loadStudyPlanConflictBackups(
+  userId: string
+): StoredStudyPlanConflictBackup[] {
+  return readJson<StoredStudyPlanConflictBackup[]>(
+    `${STUDY_PLAN_BACKUP_PREFIX}${userId}`,
+    []
+  );
+}
+
+export function appendStudyPlanConflictBackup(
+  userId: string,
+  entry: StoredStudyPlanConflictBackup
+): void {
+  const existing = loadStudyPlanConflictBackups(userId);
+  const next = [entry, ...existing].slice(0, 10);
+  writeJson(`${STUDY_PLAN_BACKUP_PREFIX}${userId}`, next);
+}
+
 export function loadSyncQueue(userId: string): PendingSyncOperation[] {
   return readJson<PendingSyncOperation[]>(`${SYNC_QUEUE_PREFIX}${userId}`, []);
 }

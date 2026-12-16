@@ -10,7 +10,42 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 
-function getGeminiClient(): GoogleGenAI | null {
+export const GEMINI_TOTAL_TIMEOUT_MS = 25_000;
+export const GEMINI_ATTEMPT_TIMEOUT_MS = 25_000;
+export const GEMINI_MAX_RETRY_ATTEMPTS = 2;
+export const STUDY_PLAN_MAX_DAYS = 7;
+export const STUDY_PLAN_MAX_TASKS_PER_DAY = 2;
+
+export class StudyPlanValidationError extends Error {
+  readonly code = 'validation_error';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'StudyPlanValidationError';
+  }
+}
+
+export class GeminiDeadlineError extends Error {
+  readonly code = 'timeout';
+
+  constructor(message = 'The AI request exceeded the allowed time limit.') {
+    super(message);
+    this.name = 'GeminiDeadlineError';
+  }
+}
+
+export interface GeminiClientLike {
+  models: {
+    generateContent: (params: Record<string, unknown>) => Promise<{ text?: string }>;
+  };
+  chats: {
+    create: (params: Record<string, unknown>) => {
+      sendMessage: (params: Record<string, unknown>) => Promise<{ text?: string }>;
+    };
+  };
+}
+
+function getGeminiClient(): GeminiClientLike | null {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
@@ -18,12 +53,179 @@ function getGeminiClient(): GoogleGenAI | null {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 25000,
+      timeout: GEMINI_ATTEMPT_TIMEOUT_MS,
+      retryOptions: {
+        attempts: GEMINI_MAX_RETRY_ATTEMPTS,
+        initialDelay: 0.5,
+        maxDelay: 1,
+        expBase: 2,
+        jitter: 0,
+      },
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
+  }) as unknown as GeminiClientLike;
+}
+
+export function redactPotentialSecrets(input: string): string {
+  return input
+    .replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:key|api_key|apikey)=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+function extractUpstreamHttpStatus(error: unknown): number | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const candidate = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    response?: { status?: unknown };
+  };
+  for (const val of [
+    candidate.status,
+    candidate.statusCode,
+    candidate.response?.status,
+    candidate.code,
+  ]) {
+    if (typeof val === 'number' && val >= 100 && val <= 599) {
+      return val;
+    }
+  }
+  return null;
+}
+
+export interface ClassifiedGeminiError {
+  status: number;
+  code:
+    | 'validation_error'
+    | 'timeout'
+    | 'auth_error'
+    | 'rate_limited'
+    | 'upstream_unavailable'
+    | 'internal_error';
+  message: string;
+  upstreamStatus: number | null;
+}
+
+/**
+ * Classifies Gemini / SDK / validation errors into safe HTTP responses.
+ * Never returns API keys, stack traces, or raw internal SDK error strings.
+ */
+export function classifyGeminiError(
+  error: unknown,
+  didTimeout = false
+): ClassifiedGeminiError {
+  const upstreamStatus = extractUpstreamHttpStatus(error);
+  const rawMessage = error instanceof Error ? error.message : String(error ?? '');
+  const errorName = error instanceof Error ? error.name : '';
+
+  if (error instanceof StudyPlanValidationError) {
+    return {
+      status: 422,
+      code: 'validation_error',
+      message: error.message,
+      upstreamStatus,
+    };
+  }
+
+  if (
+    didTimeout ||
+    error instanceof GeminiDeadlineError ||
+    upstreamStatus === 504 ||
+    upstreamStatus === 408 ||
+    errorName === 'AbortError' ||
+    errorName === 'TimeoutError' ||
+    /timeout|timed out|deadline[-_ ]?exceeded|etimedout/i.test(rawMessage)
+  ) {
+    return {
+      status: 504,
+      code: 'timeout',
+      message: 'The study planner request timed out. Please try again in a moment.',
+      upstreamStatus,
+    };
+  }
+
+  if (
+    upstreamStatus === 401 ||
+    upstreamStatus === 403 ||
+    /api[_ ]?key|unauthenticated|permission[-_ ]?denied|invalid.*key/i.test(rawMessage)
+  ) {
+    return {
+      status: 503,
+      code: 'auth_error',
+      message: 'The AI study service is temporarily unavailable due to a configuration issue.',
+      upstreamStatus,
+    };
+  }
+
+  if (
+    upstreamStatus === 429 ||
+    /resource[-_ ]?exhausted|rate[-_ ]?limit|quota/i.test(rawMessage)
+  ) {
+    return {
+      status: 429,
+      code: 'rate_limited',
+      message: 'The AI study service is busy right now. Please wait a moment and try again.',
+      upstreamStatus,
+    };
+  }
+
+  if (
+    upstreamStatus === 503 ||
+    upstreamStatus === 502 ||
+    /service unavailable|unavailable|bad gateway/i.test(rawMessage)
+  ) {
+    return {
+      status: 503,
+      code: 'upstream_unavailable',
+      message: 'The AI study service is temporarily unavailable. Please try again shortly.',
+      upstreamStatus,
+    };
+  }
+
+  return {
+    status: 500,
+    code: 'internal_error',
+    message: 'Unable to complete the AI request right now. Please try again.',
+    upstreamStatus,
+  };
+}
+
+/**
+ * Enforces a hard total wall-clock deadline across the SDK call AND any retries.
+ * Aborts the underlying fetch via AbortSignal and rejects with GeminiDeadlineError.
+ */
+export async function withGeminiDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  totalTimeoutMs: number = GEMINI_TOTAL_TIMEOUT_MS
+): Promise<T> {
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let didTimeout = false;
+
+  const deadlinePromise = new Promise<never>((_resolve, reject) => {
+    timeoutId = setTimeout(() => {
+      didTimeout = true;
+      const err = new GeminiDeadlineError();
+      controller.abort(err);
+      reject(err);
+    }, totalTimeoutMs);
   });
+
+  try {
+    return await Promise.race([operation(controller.signal), deadlinePromise]);
+  } catch (error) {
+    if (didTimeout) {
+      throw new GeminiDeadlineError();
+    }
+    throw error;
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+  }
 }
 
 interface AssignmentSummaryInput {
@@ -39,7 +241,105 @@ interface ChatTurnInput {
   text: string;
 }
 
-async function createServer() {
+/**
+ * Strictly validates generated study plans without silently truncating days or tasks.
+ */
+export function normalizeGeneratedStudyPlan(raw: unknown) {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new StudyPlanValidationError(
+      'Generated study plan was not a valid JSON object. Please regenerate.'
+    );
+  }
+  const obj = raw as { summary?: unknown; days?: unknown };
+  if (!Array.isArray(obj.days)) {
+    throw new StudyPlanValidationError(
+      'Generated study plan did not include a days array. Please regenerate.'
+    );
+  }
+  if (obj.days.length === 0) {
+    throw new StudyPlanValidationError(
+      'Generated study plan did not include any days. Please regenerate.'
+    );
+  }
+  if (obj.days.length > STUDY_PLAN_MAX_DAYS) {
+    throw new StudyPlanValidationError(
+      `Generated study plan exceeded the maximum of ${STUDY_PLAN_MAX_DAYS} days. Please regenerate.`
+    );
+  }
+
+  const days = obj.days.map((entry) => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new StudyPlanValidationError(
+        'Generated study plan included an invalid day entry. Please regenerate.'
+      );
+    }
+    const d = entry as Record<string, unknown>;
+    if (typeof d.day !== 'string' || !d.day.trim()) {
+      throw new StudyPlanValidationError(
+        'Generated study plan included a day without a valid label. Please regenerate.'
+      );
+    }
+    if (!Array.isArray(d.tasks)) {
+      throw new StudyPlanValidationError(
+        'Generated study plan included an invalid tasks list for a day. Please regenerate.'
+      );
+    }
+    if (d.tasks.length > STUDY_PLAN_MAX_TASKS_PER_DAY) {
+      throw new StudyPlanValidationError(
+        `Generated study plan exceeded the maximum of ${STUDY_PLAN_MAX_TASKS_PER_DAY} focused study blocks per day. Please regenerate.`
+      );
+    }
+
+    const normalizedTasks = d.tasks.map((tEntry) => {
+      if (typeof tEntry !== 'object' || tEntry === null || Array.isArray(tEntry)) {
+        throw new StudyPlanValidationError(
+          'Generated study plan included an invalid study block. Please regenerate.'
+        );
+      }
+      const t = tEntry as Record<string, unknown>;
+      const assignmentTitle =
+        typeof t.assignmentTitle === 'string' ? t.assignmentTitle.trim() : '';
+      const subject = typeof t.subject === 'string' ? t.subject.trim() : '';
+      const duration = typeof t.duration === 'string' ? t.duration.trim() : '';
+      const tip = typeof t.tip === 'string' ? t.tip.trim() : '';
+
+      if (!assignmentTitle || !subject || !duration) {
+        throw new StudyPlanValidationError(
+          'Generated study plan included a study block missing required details. Please regenerate.'
+        );
+      }
+
+      return {
+        assignmentTitle: assignmentTitle.slice(0, 120),
+        subject: subject.slice(0, 80),
+        duration: duration.slice(0, 40),
+        tip: tip.slice(0, 300),
+      };
+    });
+
+    return {
+      day: d.day.trim().slice(0, 40),
+      dateLabel: typeof d.dateLabel === 'string' ? d.dateLabel.trim().slice(0, 60) : '',
+      focus: typeof d.focus === 'string' ? d.focus.trim().slice(0, 200) : '',
+      tasks: normalizedTasks,
+    };
+  });
+
+  return {
+    summary: typeof obj.summary === 'string' ? obj.summary.trim().slice(0, 1000) : '',
+    days,
+  };
+}
+
+export interface CreateAppOptions {
+  getClient?: () => GeminiClientLike | null;
+  totalTimeoutMs?: number;
+}
+
+export function createApp(options: CreateAppOptions = {}) {
+  const resolveClient = options.getClient ?? getGeminiClient;
+  const totalTimeoutMs = options.totalTimeoutMs ?? GEMINI_TOTAL_TIMEOUT_MS;
+
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
@@ -48,60 +348,36 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  const logGeminiDiagnostic = (
+    route: string,
+    classified: ClassifiedGeminiError,
+    durationMs: number,
+    error: unknown
+  ) => {
+    const errorName = error instanceof Error ? error.name : typeof error;
+    const rawDetail =
+      error instanceof Error ? redactPotentialSecrets(error.message).slice(0, 200) : '';
+    console.error(
+      JSON.stringify({
+        event: 'gemini_request_error',
+        route,
+        code: classified.code,
+        status: classified.status,
+        upstreamStatus: classified.upstreamStatus,
+        durationMs,
+        errorName,
+        ...(rawDetail ? { detail: rawDetail } : {}),
+      })
+    );
+  };
+
   // Plan My Week endpoint using Gemini 4 Hydrogen
-  function normalizeGeneratedStudyPlan(raw: unknown) {
-    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-      throw new Error('Generated study plan was not a valid JSON object.');
-    }
-    const obj = raw as { summary?: unknown; days?: unknown };
-    if (!Array.isArray(obj.days)) {
-      throw new Error('Generated study plan did not include a days array.');
-    }
-
-    const days = obj.days.slice(0, 7).map((entry, dayIdx) => {
-      const d =
-        typeof entry === 'object' && entry !== null ? (entry as Record<string, unknown>) : {};
-      const rawTasks = Array.isArray(d.tasks) ? d.tasks : [];
-
-      const normalizedTasks = rawTasks.map((tEntry) => {
-        const t =
-          typeof tEntry === 'object' && tEntry !== null
-            ? (tEntry as Record<string, unknown>)
-            : {};
-        return {
-          assignmentTitle:
-            String(t.assignmentTitle ?? '').trim().slice(0, 120) || 'Study focus block',
-          subject: String(t.subject ?? '').trim().slice(0, 80) || 'General',
-          duration: String(t.duration ?? '').trim().slice(0, 40) || '30 min',
-          tip: String(t.tip ?? '').trim().slice(0, 300),
-        };
-      });
-
-      if (normalizedTasks.length > 2) {
-        throw new Error(
-          'Generated study plan exceeded the maximum of 2 focused study blocks per day. Please regenerate.'
-        );
-      }
-
-      return {
-        day: String(d.day ?? '').trim().slice(0, 40) || `Day ${dayIdx + 1}`,
-        dateLabel: String(d.dateLabel ?? '').trim().slice(0, 60),
-        focus: String(d.focus ?? '').trim().slice(0, 200),
-        tasks: normalizedTasks,
-      };
-    });
-
-    return {
-      summary: String(obj.summary ?? '').trim().slice(0, 1000),
-      days,
-    };
-  }
-
   app.post('/api/gemini/plan-week', async (req, res) => {
-    const ai = getGeminiClient();
+    const ai = resolveClient();
     if (!ai) {
       res.status(503).json({
         error: 'Gemini API key is not configured in environment secrets.',
+        code: 'auth_error',
       });
       return;
     }
@@ -115,6 +391,7 @@ async function createServer() {
     if (!Array.isArray(assignments) || assignments.length === 0) {
       res.status(400).json({
         error: 'Add at least one pending assignment to generate a study plan.',
+        code: 'bad_request',
       });
       return;
     }
@@ -135,58 +412,64 @@ async function createServer() {
       `Create a practical, realistic 7-day day-by-day study plan starting today that prioritizes urgent and high-priority deadlines without burning out the student. Include at most 7 days and NO MORE THAN 2 focused study blocks per day (combine related assignments into a cohesive study block when needed). Every study block must have a non-empty assignmentTitle, subject, and duration.`,
     ].join('\n\n');
 
+    const startedAt = Date.now();
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are an organized, encouraging academic study planner for college and high school students. Return a concise, actionable 7-day study schedule (maximum 7 days, maximum 2 focused study blocks per day) in valid JSON matching the requested schema. Always provide non-empty assignmentTitle, subject, and duration for every block, and keep tips short and practical.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            required: ['summary', 'days'],
-            properties: {
-              summary: {
-                type: Type.STRING,
-                description:
-                  'A brief 1-2 sentence overview of the week focus and deadline strategy.',
-              },
-              days: {
-                type: Type.ARRAY,
-                maxItems: '7',
-                items: {
-                  type: Type.OBJECT,
-                  required: ['day', 'dateLabel', 'focus', 'tasks'],
-                  properties: {
-                    day: {
-                      type: Type.STRING,
-                      description: 'Day name such as Monday or Today',
-                    },
-                    dateLabel: {
-                      type: Type.STRING,
-                      description: 'Short date label such as Dec 12',
-                    },
-                    focus: {
-                      type: Type.STRING,
-                      description: 'Short theme for the day, e.g. Calculus & Lab Prep',
-                    },
-                    tasks: {
-                      type: Type.ARRAY,
-                      maxItems: '2',
-                      items: {
-                        type: Type.OBJECT,
-                        required: ['assignmentTitle', 'subject', 'duration', 'tip'],
-                        properties: {
-                          assignmentTitle: { type: Type.STRING },
-                          subject: { type: Type.STRING },
-                          duration: {
-                            type: Type.STRING,
-                            description: 'Estimated block such as 45 min or 1.5 hrs',
-                          },
-                          tip: {
-                            type: Type.STRING,
-                            description: 'One short concrete study action',
+      const response = await withGeminiDeadline(
+        (abortSignal) =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: prompt,
+            config: {
+              abortSignal,
+              systemInstruction:
+                'You are an organized, encouraging academic study planner for college and high school students. Return a concise, actionable 7-day study schedule (maximum 7 days, maximum 2 focused study blocks per day) in valid JSON matching the requested schema. Always provide non-empty assignmentTitle, subject, and duration for every block, and keep tips short and practical.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                required: ['summary', 'days'],
+                properties: {
+                  summary: {
+                    type: Type.STRING,
+                    description:
+                      'A brief 1-2 sentence overview of the week focus and deadline strategy.',
+                  },
+                  days: {
+                    type: Type.ARRAY,
+                    maxItems: '7',
+                    items: {
+                      type: Type.OBJECT,
+                      required: ['day', 'dateLabel', 'focus', 'tasks'],
+                      properties: {
+                        day: {
+                          type: Type.STRING,
+                          description: 'Day name such as Monday or Today',
+                        },
+                        dateLabel: {
+                          type: Type.STRING,
+                          description: 'Short date label such as Dec 12',
+                        },
+                        focus: {
+                          type: Type.STRING,
+                          description: 'Short theme for the day, e.g. Calculus & Lab Prep',
+                        },
+                        tasks: {
+                          type: Type.ARRAY,
+                          maxItems: '2',
+                          items: {
+                            type: Type.OBJECT,
+                            required: ['assignmentTitle', 'subject', 'duration', 'tip'],
+                            properties: {
+                              assignmentTitle: { type: Type.STRING },
+                              subject: { type: Type.STRING },
+                              duration: {
+                                type: Type.STRING,
+                                description: 'Estimated block such as 45 min or 1.5 hrs',
+                              },
+                              tip: {
+                                type: Type.STRING,
+                                description: 'One short concrete study action',
+                              },
+                            },
                           },
                         },
                       },
@@ -195,43 +478,47 @@ async function createServer() {
                 },
               },
             },
-          },
-        },
-      });
+          }),
+        totalTimeoutMs
+      );
 
-      const rawText = (response.text ?? '{}').trim();
-      const parsed = JSON.parse(rawText);
+      const rawText = (response.text ?? '').trim();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        throw new StudyPlanValidationError(
+          'Generated study plan was not valid JSON. Please regenerate.'
+        );
+      }
+
       const plan = normalizeGeneratedStudyPlan(parsed);
       res.json({ plan });
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Failed to generate study plan.';
-      const isTimeout =
-        /timeout|timed out|abort|deadline-exceeded/i.test(message) ||
-        (error as { code?: unknown })?.code === 'UND_ERR_HEADERS_TIMEOUT';
-      const isValidationError =
-        /exceeded the maximum of 2 focused study blocks/i.test(message) ||
-        /was not a valid JSON object|did not include a days array/i.test(message);
-
-      console.error('Gemini plan-week error:', error);
-      if (isTimeout) {
-        res.status(504).json({ error: 'Gemini request timed out. Please try again.' });
-        return;
-      }
-      if (isValidationError) {
-        res.status(422).json({ error: message });
-        return;
-      }
-      res.status(500).json({ error: message });
+      const classified = classifyGeminiError(
+        error,
+        error instanceof GeminiDeadlineError
+      );
+      logGeminiDiagnostic(
+        '/api/gemini/plan-week',
+        classified,
+        Date.now() - startedAt,
+        error
+      );
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+      });
     }
   });
 
   // Multi-turn Study Coach chatbot endpoint
   app.post('/api/gemini/chat', async (req, res) => {
-    const ai = getGeminiClient();
+    const ai = resolveClient();
     if (!ai) {
       res.status(503).json({
         error: 'Gemini API key is not configured in environment secrets.',
+        code: 'auth_error',
       });
       return;
     }
@@ -243,13 +530,19 @@ async function createServer() {
     };
 
     if (!Array.isArray(messages) || messages.length === 0) {
-      res.status(400).json({ error: 'Message history is required.' });
+      res.status(400).json({
+        error: 'Message history is required.',
+        code: 'bad_request',
+      });
       return;
     }
 
     const latestMessage = messages[messages.length - 1];
     if (!latestMessage || latestMessage.role !== 'user' || !latestMessage.text.trim()) {
-      res.status(400).json({ error: 'Latest message must be a non-empty user turn.' });
+      res.status(400).json({
+        error: 'Latest message must be a non-empty user turn.',
+        code: 'bad_request',
+      });
       return;
     }
 
@@ -278,30 +571,57 @@ async function createServer() {
       parts: [{ text: String(m.text || '') }],
     }));
 
+    const startedAt = Date.now();
     try {
-      const chat = ai.chats.create({
-        model: 'gemini-4-hydrogen',
-        history,
-        config: {
-          systemInstruction,
-        },
-      });
+      const response = await withGeminiDeadline(
+        (abortSignal) => {
+          const chat = ai.chats.create({
+            model: 'gemini-4-hydrogen',
+            history,
+            config: {
+              systemInstruction,
+            },
+          });
 
-      const response = await chat.sendMessage({
-        message: latestMessage.text.trim(),
-      });
+          // Copy systemInstruction into per-request config because @google/genai
+          // sendMessage config does not inherit from chat-level config.
+          return chat.sendMessage({
+            message: latestMessage.text.trim(),
+            config: {
+              systemInstruction,
+              abortSignal,
+            },
+          });
+        },
+        totalTimeoutMs
+      );
 
       res.json({
         reply: (response.text ?? '').trim() || 'I am ready to help with your study plan.',
       });
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Failed to reach Study Coach.';
-      console.error('Gemini chat error:', error);
-      res.status(500).json({ error: message });
+      const classified = classifyGeminiError(
+        error,
+        error instanceof GeminiDeadlineError
+      );
+      logGeminiDiagnostic(
+        '/api/gemini/chat',
+        classified,
+        Date.now() - startedAt,
+        error
+      );
+      res.status(classified.status).json({
+        error: classified.message,
+        code: classified.code,
+      });
     }
   });
 
+  return app;
+}
+
+async function createServer() {
+  const app = createApp();
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
@@ -360,4 +680,11 @@ async function createServer() {
   });
 }
 
-void createServer();
+const isDirectRun =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === __filename;
+
+if (isDirectRun) {
+  void createServer();
+}
+

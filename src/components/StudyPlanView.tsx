@@ -1,7 +1,10 @@
 import React, { useState } from 'react';
 import { CalendarDays, Loader2, Sparkles, WifiOff } from 'lucide-react';
 import type { StudyPlanResponse } from '../types';
-import { sanitizeStudyPlanForFirestore } from '../firebase';
+import {
+  STUDY_PLAN_MAX_DAYS,
+  STUDY_PLAN_MAX_TASKS_PER_DAY,
+} from '../utils/studyPlanConcurrency';
 import { usePlanner } from '../context/PlannerContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
@@ -9,10 +12,90 @@ interface StudyPlanViewProps {
   compact?: boolean;
 }
 
+export function validateReceivedStudyPlan(raw: unknown): StudyPlanResponse {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Received an unexpected plan format. Please try again.');
+  }
+  const obj = raw as { summary?: unknown; days?: unknown };
+  if (!Array.isArray(obj.days)) {
+    throw new Error('Received an unexpected plan format. Please try again.');
+  }
+  if (obj.days.length === 0) {
+    throw new Error(
+      'The generated study plan did not contain any days. Please try again.'
+    );
+  }
+  if (obj.days.length > STUDY_PLAN_MAX_DAYS) {
+    throw new Error(
+      `The generated study plan contained ${obj.days.length} days (maximum is ${STUDY_PLAN_MAX_DAYS}). Your existing saved plan was kept—please try generating again.`
+    );
+  }
+  for (const dayItem of obj.days) {
+    if (typeof dayItem !== 'object' || dayItem === null || Array.isArray(dayItem)) {
+      throw new Error(
+        'The generated study plan included an invalid day entry. Your existing saved plan was kept—please try again.'
+      );
+    }
+    const d = dayItem as { day?: unknown; tasks?: unknown };
+    if (typeof d.day !== 'string' || !d.day.trim()) {
+      throw new Error(
+        'The generated study plan included a day without a label. Your existing saved plan was kept—please try again.'
+      );
+    }
+    if (!Array.isArray(d.tasks)) {
+      throw new Error(
+        'The generated study plan included invalid study tasks. Your existing saved plan was kept—please try again.'
+      );
+    }
+    if (d.tasks.length > STUDY_PLAN_MAX_TASKS_PER_DAY) {
+      throw new Error(
+        `The generated study plan exceeded the maximum of ${STUDY_PLAN_MAX_TASKS_PER_DAY} focused study blocks per day. Your existing saved plan was kept—please try generating again.`
+      );
+    }
+  }
+  return obj as StudyPlanResponse;
+}
+
+export async function parseStudyPlanApiResponse(
+  response: { ok: boolean; status: number; json: () => Promise<unknown> }
+): Promise<StudyPlanResponse> {
+  let data: { plan?: unknown; error?: unknown } | null = null;
+  try {
+    const parsed = await response.json();
+    if (typeof parsed === 'object' && parsed !== null) {
+      data = parsed as { plan?: unknown; error?: unknown };
+    }
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const serverMsg =
+      typeof data?.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : null;
+    if (response.status === 422) {
+      throw new Error(
+        serverMsg ||
+          'The generated study plan did not meet the 7-day, 2-block schedule limits. Your existing saved plan was kept—please try again.'
+      );
+    }
+    if (response.status === 504) {
+      throw new Error(
+        serverMsg ||
+          'The study planner request timed out. Your existing saved plan was kept—please try again.'
+      );
+    }
+    throw new Error(serverMsg || 'Could not generate your study plan.');
+  }
+
+  return validateReceivedStudyPlan(data?.plan);
+}
+
 export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
   compact = false,
 }) => {
-  const { user, pendingAssignments, studyPlan: plan, saveStudyPlan } = usePlanner();
+  const { user, pendingAssignments, studyPlan: plan, saveStudyPlan, syncStatus } = usePlanner();
   const studentName = user?.name ?? 'Student';
   const isOnline = useOnlineStatus();
   const [loading, setLoading] = useState(false);
@@ -53,16 +136,8 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'Could not generate your study plan.');
-      }
-
-      if (data.plan && Array.isArray(data.plan.days)) {
-        saveStudyPlan(sanitizeStudyPlanForFirestore(data.plan as StudyPlanResponse));
-      } else {
-        throw new Error('Received an unexpected plan format. Try again.');
-      }
+      const validatedPlan = await parseStudyPlanApiResponse(response);
+      saveStudyPlan(validatedPlan);
     } catch (error) {
       const msg = error instanceof Error ? error.message : '';
       const isNetworkFailure =
@@ -134,6 +209,16 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
           <span>
             Offline mode active. Tap &ldquo;Plan my week&rdquo; once you are back online.
           </span>
+        </div>
+      )}
+
+      {syncStatus.studyPlanConflict && (
+        <div
+          role="alert"
+          className="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs leading-relaxed text-rose-900"
+        >
+          Unresolved sync conflict: both your device version and cloud version are
+          preserved. Resolve the conflict using the banner at the top of the app.
         </div>
       )}
 

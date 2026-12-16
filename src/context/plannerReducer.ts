@@ -3,6 +3,7 @@ import type {
   Assignment,
   AssignmentFilter,
   PendingSyncOperation,
+  StudyPlanConflictInfo,
   StudyPlanResponse,
   TodoItem,
 } from '../types';
@@ -20,10 +21,12 @@ import {
   assignmentOpKey,
   clearOperationErrors,
   enqueueSyncOperation,
+  markOperationConflict,
   markOperationFailed,
   reconcileAssignmentsWithQueue,
   reconcileTodosWithQueue,
   removeOperation,
+  resolveStudyPlanConflictInQueue,
   todoOpKey,
 } from '../utils/syncQueue';
 
@@ -40,6 +43,8 @@ export interface PlannerState {
   assignments: Assignment[];
   todos: TodoItem[];
   studyPlan: StudyPlanResponse | null;
+  studyPlanServerVersion: string | null;
+  studyPlanServerExists: boolean | undefined;
   filter: AssignmentFilter;
   searchQuery: string;
   activeTab: ActiveTab;
@@ -66,6 +71,8 @@ export function createInitialPlannerState(
     assignments: [],
     todos: [],
     studyPlan: null,
+    studyPlanServerVersion: null,
+    studyPlanServerExists: undefined,
     filter: 'all',
     searchQuery: '',
     activeTab: 'assignments',
@@ -93,6 +100,8 @@ export type PlannerAction =
       assignments: Assignment[];
       todos: TodoItem[];
       studyPlan: StudyPlanResponse | null;
+      studyPlanServerVersion?: string | null;
+      studyPlanServerExists?: boolean | undefined;
       pomodoroStats: PomodoroStats;
       syncQueue: PendingSyncOperation[];
     }
@@ -139,7 +148,18 @@ export type PlannerAction =
   | { type: 'TODOS_CLEARED_COMPLETED'; queuedAt: string }
   | { type: 'REMOTE_TODOS_RECEIVED'; todos: TodoItem[] }
   | { type: 'STUDY_PLAN_SAVED'; plan: StudyPlanResponse; queuedAt: string }
-  | { type: 'REMOTE_STUDY_PLAN_RECEIVED'; plan: StudyPlanResponse | null }
+  | {
+      type: 'REMOTE_STUDY_PLAN_RECEIVED';
+      plan: StudyPlanResponse | null;
+      serverVersion?: string | null;
+      serverExists?: boolean;
+      hasPendingWrites?: boolean;
+    }
+  | {
+      type: 'STUDY_PLAN_CONFLICT_RESOLVED';
+      resolution: 'keep_local' | 'keep_latest_local' | 'keep_server';
+      resolvedAt: string;
+    }
   | { type: 'POMODORO_TICK' }
   | { type: 'POMODORO_TOGGLE_RUNNING' }
   | { type: 'POMODORO_SELECT_PHASE'; phase: PomodoroPhase }
@@ -158,6 +178,7 @@ export type PlannerAction =
   | { type: 'SYNC_FINISHED' }
   | { type: 'SYNC_OP_SUCCEEDED'; key: string }
   | { type: 'SYNC_OP_FAILED'; key: string; error: string }
+  | { type: 'SYNC_OP_CONFLICT'; key: string; conflict: StudyPlanConflictInfo }
   | { type: 'SYNC_RETRY_REQUESTED' }
   | { type: 'SET_SUBSCRIPTION_ERROR'; error: string | null };
 
@@ -191,6 +212,8 @@ export function plannerReducer(
         assignments: reconciledAssignments,
         todos: reconciledTodos,
         studyPlan: action.studyPlan,
+        studyPlanServerVersion: action.studyPlanServerVersion ?? null,
+        studyPlanServerExists: action.studyPlanServerExists,
         syncQueue: action.syncQueue,
         isSyncing: false,
         subscriptionError: null,
@@ -464,6 +487,8 @@ export function plannerReducer(
         kind: 'study_plan_save',
         plan: action.plan,
         queuedAt: action.queuedAt,
+        baseServerVersion: state.studyPlanServerVersion,
+        basePlanExists: state.studyPlanServerExists,
       });
       return {
         ...state,
@@ -473,18 +498,60 @@ export function plannerReducer(
     }
 
     case 'REMOTE_STUDY_PLAN_RECEIVED': {
+      const isAuthoritative = !action.hasPendingWrites;
+      const nextServerVersion =
+        isAuthoritative && action.serverVersion !== undefined
+          ? action.serverVersion
+          : state.studyPlanServerVersion;
+      const nextServerExists =
+        isAuthoritative && action.serverExists !== undefined
+          ? action.serverExists
+          : state.studyPlanServerExists;
+
       const hasPendingPlanSave = state.syncQueue.some(
         (op) => op.key === STUDY_PLAN_OP_KEY
       );
-      if (hasPendingPlanSave) {
-        return state;
-      }
-      if (!action.plan) {
-        return state;
+      if (hasPendingPlanSave || !action.plan) {
+        return {
+          ...state,
+          studyPlanServerVersion: nextServerVersion,
+          studyPlanServerExists: nextServerExists,
+        };
       }
       return {
         ...state,
         studyPlan: action.plan,
+        studyPlanServerVersion: nextServerVersion,
+        studyPlanServerExists: nextServerExists,
+      };
+    }
+
+    case 'STUDY_PLAN_CONFLICT_RESOLVED': {
+      const result = resolveStudyPlanConflictInQueue(
+        state.syncQueue,
+        action.resolution,
+        action.resolvedAt
+      );
+      if (!result.resolved) {
+        return state;
+      }
+      return {
+        ...state,
+        studyPlan:
+          action.resolution === 'keep_server'
+            ? result.keptPlan
+            : result.keptPlan ?? state.studyPlan,
+        studyPlanServerVersion:
+          result.resolvedServerVersion !== null
+            ? result.resolvedServerVersion
+            : action.resolution === 'keep_server'
+              ? null
+              : state.studyPlanServerVersion,
+        studyPlanServerExists:
+          result.resolvedServerExists !== undefined
+            ? result.resolvedServerExists
+            : state.studyPlanServerExists,
+        syncQueue: result.queue,
       };
     }
 
@@ -657,6 +724,16 @@ export function plannerReducer(
       return {
         ...state,
         syncQueue: markOperationFailed(state.syncQueue, action.key, action.error),
+      };
+
+    case 'SYNC_OP_CONFLICT':
+      return {
+        ...state,
+        syncQueue: markOperationConflict(
+          state.syncQueue,
+          action.key,
+          action.conflict
+        ),
       };
 
     case 'SYNC_RETRY_REQUESTED':

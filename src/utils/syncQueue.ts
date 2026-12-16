@@ -1,9 +1,15 @@
 import type {
   Assignment,
   PendingSyncOperation,
+  StudyPlanConflictInfo,
+  StudyPlanResponse,
   SyncStatusState,
   TodoItem,
 } from '../types';
+import {
+  areStudyPlansEqual,
+  isStudyPlanConflictError,
+} from './studyPlanConcurrency';
 
 export function assignmentOpKey(assignmentId: string): string {
   return `assignment:${assignmentId}`;
@@ -111,6 +117,50 @@ export function enqueueSyncOperation(
     return [...rest, { ...nextOp, isNew: false, failedError: undefined }];
   }
 
+  // Study Plan coalescing:
+  // Never let a newer save overwrite an unresolved conflict or discard its baseline.
+  if (existing.kind === 'study_plan_save' && nextOp.kind === 'study_plan_save') {
+    if (existing.conflict) {
+      const priorDrafts = existing.conflict.queuedLocalPlans ?? [];
+      const alreadyStored =
+        areStudyPlansEqual(existing.plan, nextOp.plan) ||
+        priorDrafts.some((draft) => areStudyPlansEqual(draft, nextOp.plan));
+      const queuedLocalPlans = alreadyStored
+        ? priorDrafts
+        : [...priorDrafts, nextOp.plan];
+
+      return [
+        ...rest,
+        {
+          ...existing,
+          conflict: {
+            ...existing.conflict,
+            queuedLocalPlans,
+          },
+        },
+      ];
+    }
+
+    const baseServerVersion =
+      existing.baseServerVersion !== undefined
+        ? existing.baseServerVersion
+        : nextOp.baseServerVersion;
+    const basePlanExists =
+      existing.basePlanExists !== undefined
+        ? existing.basePlanExists
+        : nextOp.basePlanExists;
+
+    return [
+      ...rest,
+      {
+        ...nextOp,
+        baseServerVersion,
+        basePlanExists,
+        failedError: undefined,
+      },
+    ];
+  }
+
   // Default: replace older op on the same key cleanly
   return [...rest, { ...nextOp, failedError: undefined }];
 }
@@ -180,22 +230,153 @@ export function reconcileTodosWithQueue(
   return Array.from(byId.values());
 }
 
+export function isConflictOperation(op: PendingSyncOperation): boolean {
+  return op.kind === 'study_plan_save' && Boolean(op.conflict);
+}
+
 export function markOperationFailed(
   queue: PendingSyncOperation[],
   key: string,
   errorMessage: string
 ): PendingSyncOperation[] {
-  return queue.map((op) =>
-    op.key === key ? { ...op, failedError: errorMessage } : op
-  );
+  return queue.map((op) => {
+    if (op.key !== key) return op;
+    // Never downgrade an unresolved conflict to an ordinary retryable failure
+    if (isConflictOperation(op)) return op;
+    return { ...op, failedError: errorMessage };
+  });
 }
 
+export function markOperationConflict(
+  queue: PendingSyncOperation[],
+  key: string,
+  conflict: StudyPlanConflictInfo
+): PendingSyncOperation[] {
+  return queue.map((op) => {
+    if (op.key !== key || op.kind !== 'study_plan_save') return op;
+    const existingDrafts = op.conflict?.queuedLocalPlans ?? [];
+    const nextDrafts = conflict.queuedLocalPlans ?? existingDrafts;
+    return {
+      ...op,
+      failedError: undefined,
+      conflict: {
+        ...conflict,
+        queuedLocalPlans: nextDrafts.length > 0 ? nextDrafts : undefined,
+      },
+    };
+  });
+}
+
+export interface StudyPlanConflictResolutionResult {
+  queue: PendingSyncOperation[];
+  resolved: boolean;
+  keptPlan: StudyPlanResponse | null;
+  discardedPlans: StudyPlanResponse[];
+  resolvedServerVersion: string | null;
+  resolvedServerExists: boolean | undefined;
+}
+
+/**
+ * Resolves an unresolved Study Plan conflict explicitly while returning all
+ * non-chosen versions so the caller can preserve backups without data loss.
+ */
+export function resolveStudyPlanConflictInQueue(
+  queue: PendingSyncOperation[],
+  resolution: 'keep_local' | 'keep_latest_local' | 'keep_server',
+  resolvedAt: string
+): StudyPlanConflictResolutionResult {
+  const target = queue.find(
+    (op): op is Extract<PendingSyncOperation, { kind: 'study_plan_save' }> =>
+      op.key === STUDY_PLAN_OP_KEY && op.kind === 'study_plan_save' && Boolean(op.conflict)
+  );
+
+  if (!target || !target.conflict) {
+    return {
+      queue,
+      resolved: false,
+      keptPlan: null,
+      discardedPlans: [],
+      resolvedServerVersion: null,
+      resolvedServerExists: undefined,
+    };
+  }
+
+  const conflict = target.conflict;
+  const queuedDrafts = conflict.queuedLocalPlans ?? [];
+  const rest = queue.filter((op) => op.key !== STUDY_PLAN_OP_KEY);
+
+  const uniquePlans = (plans: (StudyPlanResponse | null | undefined)[]): StudyPlanResponse[] => {
+    const out: StudyPlanResponse[] = [];
+    for (const p of plans) {
+      if (!p) continue;
+      if (!out.some((existing) => areStudyPlansEqual(existing, p))) {
+        out.push(p);
+      }
+    }
+    return out;
+  };
+
+  if (resolution === 'keep_server') {
+    const discardedPlans = uniquePlans([target.plan, ...queuedDrafts]);
+    return {
+      queue: rest,
+      resolved: true,
+      keptPlan: conflict.serverPlan,
+      discardedPlans,
+      resolvedServerVersion: conflict.serverVersion,
+      resolvedServerExists: conflict.serverPlan !== null,
+    };
+  }
+
+  const chosenLocal =
+    resolution === 'keep_latest_local' && queuedDrafts.length > 0
+      ? queuedDrafts[queuedDrafts.length - 1]
+      : target.plan;
+
+  const discardedPlans = uniquePlans([
+    conflict.serverPlan,
+    target.plan,
+    ...queuedDrafts,
+  ]).filter((p) => !areStudyPlansEqual(p, chosenLocal));
+
+  const isLegacyTimestampConflict =
+    conflict.reason === 'missing-server-timestamp' ||
+    conflict.reason === 'invalid-server-timestamp';
+
+  // Re-enqueue against the exact server version the user just reviewed (no blind overwrite)
+  const resolvedOp: PendingSyncOperation = {
+    key: STUDY_PLAN_OP_KEY,
+    kind: 'study_plan_save',
+    plan: chosenLocal,
+    queuedAt: resolvedAt,
+    baseServerVersion: conflict.serverVersion,
+    basePlanExists: conflict.serverPlan !== null,
+    ...(isLegacyTimestampConflict ? { allowLegacyTimestampOverwrite: true } : {}),
+  };
+
+  return {
+    queue: [...rest, resolvedOp],
+    resolved: true,
+    keptPlan: chosenLocal,
+    discardedPlans,
+    resolvedServerVersion: conflict.serverVersion,
+    resolvedServerExists: conflict.serverPlan !== null,
+  };
+}
+
+/**
+ * Clears ordinary transient failure markers so retryable ops can run again.
+ * Deliberately preserves unresolved conflict operations untouched.
+ */
 export function clearOperationErrors(
   queue: PendingSyncOperation[]
 ): PendingSyncOperation[] {
-  return queue.map((op) =>
-    op.failedError ? { ...op, failedError: undefined } : op
-  );
+  return queue.map((op) => {
+    if (isConflictOperation(op)) {
+      return op;
+    }
+    return op.failedError ? { ...op, failedError: undefined } : op;
+  });
 }
 
 export function removeOperation(
@@ -209,12 +390,20 @@ export function getSyncStatusSummary(
   queue: PendingSyncOperation[],
   isSyncing: boolean
 ): SyncStatusState {
-  const failedOps = queue.filter((op) => Boolean(op.failedError));
+  const conflictOps = queue.filter(
+    (op): op is Extract<PendingSyncOperation, { kind: 'study_plan_save' }> =>
+      isConflictOperation(op)
+  );
+  const failedOps = queue.filter(
+    (op) => !isConflictOperation(op) && Boolean(op.failedError)
+  );
   return {
     pendingCount: queue.length,
     failedCount: failedOps.length,
+    conflictCount: conflictOps.length,
     isSyncing,
     lastError: failedOps.length > 0 ? failedOps[0].failedError ?? null : null,
+    studyPlanConflict: conflictOps[0]?.conflict ?? null,
   };
 }
 
@@ -222,6 +411,9 @@ export function getSyncStatusSummary(
  * Distinguishes transient connectivity errors (wait for reconnect) from hard write errors.
  */
 export function isRetryableNetworkError(error: unknown): boolean {
+  if (isStudyPlanConflictError(error)) {
+    return false;
+  }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return true;
   }

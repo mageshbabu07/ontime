@@ -54,6 +54,21 @@ import {
   formatActionCodeError,
   toStudentUser,
 } from './utils/auth';
+import {
+  STUDY_PLAN_MAX_DAYS,
+  STUDY_PLAN_MAX_TASKS_PER_DAY,
+  StudyPlanConflictError,
+  evaluateStudyPlanWrite,
+  extractServerVersion,
+  isStudyPlanConflictError,
+} from './utils/studyPlanConcurrency';
+
+export {
+  STUDY_PLAN_MAX_DAYS,
+  STUDY_PLAN_MAX_TASKS_PER_DAY,
+  StudyPlanConflictError,
+  isStudyPlanConflictError,
+};
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -948,9 +963,6 @@ export async function savePomodoroStatsToFirestore(
 /*  Weekly Study Plan (persisted per student in Firestore)                    */
 /* -------------------------------------------------------------------------- */
 
-export const STUDY_PLAN_MAX_DAYS = 7;
-export const STUDY_PLAN_MAX_TASKS_PER_DAY = 2;
-
 export function isLegacyStudyPlanExceedingLimits(plan: StudyPlanResponse): boolean {
   if (!plan || !Array.isArray(plan.days)) return false;
   if (plan.days.length > STUDY_PLAN_MAX_DAYS) return true;
@@ -984,9 +996,15 @@ export function sanitizeStudyPlanForFirestore(
   };
 }
 
+export interface StudyPlanServerMeta {
+  serverVersion: string | null;
+  serverExists: boolean;
+  hasPendingWrites: boolean;
+}
+
 export function subscribeStudyPlan(
   userId: string,
-  onData: (plan: StudyPlanResponse | null) => void,
+  onData: (plan: StudyPlanResponse | null, meta?: StudyPlanServerMeta) => void,
   onError: (err: Error) => void
 ): () => void {
   const path = `users/${userId}/studyPlans/current`;
@@ -1002,16 +1020,31 @@ export function subscribeStudyPlan(
   return onSnapshot(
     docRef,
     (snapshot) => {
+      const hasPendingWrites = Boolean(snapshot.metadata?.hasPendingWrites);
       if (!snapshot.exists()) {
-        onData(null);
+        onData(null, {
+          serverVersion: null,
+          serverExists: false,
+          hasPendingWrites,
+        });
         return;
       }
       // Preserve existing legacy plans on read without truncation
       const data = snapshot.data();
-      onData({
-        summary: String(data.summary ?? ''),
-        days: Array.isArray(data.days) ? data.days : [],
-      });
+      const extractedVersion = hasPendingWrites
+        ? { token: null }
+        : extractServerVersion(data.updatedAt);
+      onData(
+        {
+          summary: String(data.summary ?? ''),
+          days: Array.isArray(data.days) ? data.days : [],
+        },
+        {
+          serverVersion: extractedVersion.token,
+          serverExists: true,
+          hasPendingWrites,
+        }
+      );
     },
     (error) => {
       try {
@@ -1023,13 +1056,23 @@ export function subscribeStudyPlan(
   );
 }
 
+export interface StudyPlanSaveConcurrencyOptions {
+  baseServerVersion?: string | null;
+  basePlanExists?: boolean;
+  allowLegacyTimestampOverwrite?: boolean;
+}
+
 export async function saveStudyPlanToFirestore(
   userId: string,
   plan: StudyPlanResponse,
-  queuedAt?: string
-): Promise<void> {
+  concurrency?: StudyPlanSaveConcurrencyOptions | string
+): Promise<{ status: 'saved' | 'unchanged'; serverVersion: string | null }> {
   const path = `users/${userId}/studyPlans/current`;
   const docRef = doc(db, `users/${userId}/studyPlans`, 'current');
+  const options: StudyPlanSaveConcurrencyOptions =
+    typeof concurrency === 'object' && concurrency !== null
+      ? concurrency
+      : {};
 
   try {
     const currentUser = assertVerifiedCurrentUser(userId);
@@ -1042,30 +1085,40 @@ export async function saveStudyPlanToFirestore(
     const sanitized = sanitizeStudyPlanForFirestore(plan);
     await ensureUserProfileDoc(buildStudentUser(currentUser));
 
-    const queuedTimeMs = queuedAt ? new Date(queuedAt).getTime() : Date.now();
-
-    await runTransaction(db, async (transaction) => {
+    return await runTransaction(db, async (transaction) => {
+      // Always re-read and re-evaluate against the authoritative server timestamp on every retry
       const existingSnap = await transaction.get(docRef);
-      if (existingSnap.exists()) {
-        const existingData = existingSnap.data();
-        const serverUpdatedAt = existingData.updatedAt;
-        let serverMs = 0;
-        if (serverUpdatedAt instanceof Timestamp) {
-          serverMs = serverUpdatedAt.toMillis();
-        } else if (serverUpdatedAt && typeof serverUpdatedAt.toDate === 'function') {
-          serverMs = serverUpdatedAt.toDate().getTime();
-        } else if (typeof serverUpdatedAt === 'number') {
-          serverMs = serverUpdatedAt;
-        }
+      const serverExists = existingSnap.exists();
+      const existingData = serverExists ? existingSnap.data() : undefined;
+      const serverPlan: StudyPlanResponse | null = existingData
+        ? {
+            summary: String(existingData.summary ?? ''),
+            days: Array.isArray(existingData.days) ? existingData.days : [],
+          }
+        : null;
 
-        if (serverMs > 0 && !Number.isNaN(serverMs) && !Number.isNaN(queuedTimeMs) && serverMs > queuedTimeMs + 1000) {
-          const conflictErr = new Error(
-            'Conflict detected: Server study plan was updated more recently than your local change. Local changes preserved for review.'
-          );
-          (conflictErr as any).code = 'study-plan-conflict';
-          throw conflictErr;
-        }
+      const decision = evaluateStudyPlanWrite({
+        serverExists,
+        serverUpdatedAt: existingData?.updatedAt,
+        serverPlan,
+        incomingPlan: sanitized,
+        baseServerVersion: options.baseServerVersion,
+        basePlanExists: options.basePlanExists,
+        allowLegacyTimestampOverwrite: options.allowLegacyTimestampOverwrite,
+      });
 
+      if (decision.action === 'conflict') {
+        throw new StudyPlanConflictError(decision);
+      }
+
+      if (decision.action === 'unchanged') {
+        return {
+          status: 'unchanged' as const,
+          serverVersion: decision.serverVersion,
+        };
+      }
+
+      if (decision.action === 'update') {
         transaction.update(docRef, {
           summary: sanitized.summary,
           days: sanitized.days,
@@ -1080,9 +1133,14 @@ export async function saveStudyPlanToFirestore(
           updatedAt: serverTimestamp(),
         });
       }
+
+      return {
+        status: 'saved' as const,
+        serverVersion: null,
+      };
     });
   } catch (error) {
-    if (typeof error === 'object' && error !== null && (error as any).code === 'study-plan-conflict') {
+    if (isStudyPlanConflictError(error)) {
       throw error;
     }
     handleFirestoreError(error, OperationType.WRITE, path);

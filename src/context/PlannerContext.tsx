@@ -10,6 +10,7 @@ import React, {
 import {
   deleteAssignmentFromFirestore,
   deleteTodoFromFirestore,
+  isStudyPlanConflictError,
   saveAssignmentToFirestore,
   savePomodoroStatsToFirestore,
   saveStudyPlanToFirestore,
@@ -44,25 +45,30 @@ import {
   type PomodoroPhase,
 } from '../utils/pomodoro';
 import {
+  appendStudyPlanConflictBackup,
   createSampleAssignments,
   getNotifiedMap,
   loadLocalAssignments,
   loadLocalStudyPlan,
   loadLocalTodos,
   loadPomodoroStats,
+  loadStudyPlanMeta,
   loadSyncQueue,
   markAssignmentNotified,
   saveLocalAssignments,
   saveLocalStudyPlan,
   saveLocalTodos,
   savePomodoroStats,
+  saveStudyPlanMeta,
   saveSyncQueue,
 } from '../utils/storage';
 import {
   POMODORO_OP_KEY,
   enqueueSyncOperation,
   getSyncStatusSummary,
+  isConflictOperation,
   isRetryableNetworkError,
+  resolveStudyPlanConflictInQueue,
 } from '../utils/syncQueue';
 import { createTodoItem, getTodoMetrics, sortTodos } from '../utils/todos';
 import {
@@ -155,6 +161,9 @@ export interface PlannerContextValue {
   clearCompletedTodos: () => void;
 
   saveStudyPlan: (plan: StudyPlanResponse) => void;
+  resolveStudyPlanConflict: (
+    resolution: 'keep_local' | 'keep_latest_local' | 'keep_server'
+  ) => void;
 
   togglePomodoroRunning: () => void;
   selectPomodoroPhase: (phase: PomodoroPhase) => void;
@@ -208,6 +217,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     const cachedAssignments = loadLocalAssignments(user.uid);
     const cachedTodos = loadLocalTodos(user.uid);
     const cachedPlan = loadLocalStudyPlan(user.uid);
+    const cachedPlanMeta = loadStudyPlanMeta(user.uid);
     const cachedPomodoro = loadPomodoroStats(user.uid);
     let cachedQueue = loadSyncQueue(user.uid);
 
@@ -230,6 +240,8 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       assignments: cachedAssignments,
       todos: cachedTodos,
       studyPlan: cachedPlan,
+      studyPlanServerVersion: cachedPlanMeta.serverVersion,
+      studyPlanServerExists: cachedPlanMeta.serverExists,
       pomodoroStats: cachedPomodoro,
       syncQueue: cachedQueue,
     });
@@ -250,6 +262,14 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     if (!user || hydratedUidRef.current !== user.uid) return;
     saveLocalStudyPlan(user.uid, state.studyPlan);
   }, [user, state.studyPlan]);
+
+  useEffect(() => {
+    if (!user || hydratedUidRef.current !== user.uid) return;
+    saveStudyPlanMeta(user.uid, {
+      serverVersion: state.studyPlanServerVersion,
+      serverExists: state.studyPlanServerExists,
+    });
+  }, [user, state.studyPlanServerVersion, state.studyPlanServerExists]);
 
   useEffect(() => {
     if (!user || hydratedUidRef.current !== user.uid) return;
@@ -304,8 +324,14 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
 
     const unsubStudyPlan = subscribeStudyPlan(
       user.uid,
-      (remotePlan) => {
-        dispatch({ type: 'REMOTE_STUDY_PLAN_RECEIVED', plan: remotePlan });
+      (remotePlan, meta) => {
+        dispatch({
+          type: 'REMOTE_STUDY_PLAN_RECEIVED',
+          plan: remotePlan,
+          serverVersion: meta?.serverVersion,
+          serverExists: meta?.serverExists,
+          hasPendingWrites: meta?.hasPendingWrites,
+        });
       },
       (err) => {
         dispatch({ type: 'SET_SUBSCRIPTION_ERROR', error: err.message });
@@ -346,7 +372,11 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
           await savePomodoroStatsToFirestore(uid, op.stats);
           return;
         case 'study_plan_save':
-          await saveStudyPlanToFirestore(uid, op.plan, op.queuedAt);
+          await saveStudyPlanToFirestore(uid, op.plan, {
+            baseServerVersion: op.baseServerVersion,
+            basePlanExists: op.basePlanExists,
+            allowLegacyTimestampOverwrite: op.allowLegacyTimestampOverwrite,
+          });
           return;
       }
     },
@@ -368,7 +398,9 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       return;
     }
 
-    const nextRunnable = state.syncQueue.find((op) => !op.failedError);
+    const nextRunnable = state.syncQueue.find(
+      (op) => !op.failedError && !isConflictOperation(op)
+    );
     if (!nextRunnable || syncingRef.current) {
       return;
     }
@@ -385,7 +417,22 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
         }
       } catch (error) {
         if (!cancelled) {
-          if (!isRetryableNetworkError(error)) {
+          if (isStudyPlanConflictError(error)) {
+            dispatch({
+              type: 'SYNC_OP_CONFLICT',
+              key: nextRunnable.key,
+              conflict: {
+                reason: error.reason ?? 'version-mismatch',
+                message:
+                  error.message ||
+                  'Your study plan changed on another device. Both versions are preserved for review.',
+                detectedAt: new Date().toISOString(),
+                serverPlan: error.serverPlan ?? null,
+                serverVersion: error.serverVersion ?? null,
+                baseServerVersion: error.baseServerVersion ?? null,
+              },
+            });
+          } else if (!isRetryableNetworkError(error)) {
             const message =
               error instanceof Error ? error.message : 'Cloud sync failed.';
             dispatch({
@@ -772,6 +819,32 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     [user]
   );
 
+  const resolveStudyPlanConflict = useCallback(
+    (resolution: 'keep_local' | 'keep_latest_local' | 'keep_server') => {
+      if (!user) return;
+      const resolvedAt = new Date().toISOString();
+      const preview = resolveStudyPlanConflictInQueue(
+        state.syncQueue,
+        resolution,
+        resolvedAt
+      );
+      if (preview.resolved && preview.discardedPlans.length > 0) {
+        appendStudyPlanConflictBackup(user.uid, {
+          savedAt: resolvedAt,
+          resolution: resolution === 'keep_server' ? 'keep_server' : 'keep_local',
+          keptPlan: preview.keptPlan,
+          discardedPlans: preview.discardedPlans,
+        });
+      }
+      dispatch({
+        type: 'STUDY_PLAN_CONFLICT_RESOLVED',
+        resolution,
+        resolvedAt,
+      });
+    },
+    [user, state.syncQueue]
+  );
+
   const togglePomodoroRunning = useCallback(() => {
     dispatch({ type: 'POMODORO_TOGGLE_RUNNING' });
   }, []);
@@ -847,6 +920,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       deleteTodo,
       clearCompletedTodos,
       saveStudyPlan,
+      resolveStudyPlanConflict,
       togglePomodoroRunning,
       selectPomodoroPhase,
       resetPomodoro,
@@ -892,6 +966,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       deleteTodo,
       clearCompletedTodos,
       saveStudyPlan,
+      resolveStudyPlanConflict,
       togglePomodoroRunning,
       selectPomodoroPhase,
       resetPomodoro,

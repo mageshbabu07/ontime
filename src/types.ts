@@ -86,6 +86,24 @@ export interface TodoItem {
   updatedAt: string;
 }
 
+export type StudyPlanConflictReason =
+  | 'version-mismatch'
+  | 'missing-base-version'
+  | 'created-on-server'
+  | 'deleted-on-server'
+  | 'missing-server-timestamp'
+  | 'invalid-server-timestamp';
+
+export interface StudyPlanConflictInfo {
+  reason: StudyPlanConflictReason;
+  message: string;
+  detectedAt: string;
+  serverPlan: StudyPlanResponse | null;
+  serverVersion: string | null;
+  baseServerVersion: string | null;
+  queuedLocalPlans?: StudyPlanResponse[];
+}
+
 export type PendingSyncOperation =
   | {
       key: string;
@@ -151,13 +169,19 @@ export type PendingSyncOperation =
       kind: 'study_plan_save';
       plan: StudyPlanResponse;
       queuedAt: string;
+      baseServerVersion?: string | null;
+      basePlanExists?: boolean;
+      allowLegacyTimestampOverwrite?: boolean;
+      conflict?: StudyPlanConflictInfo;
       failedError?: string;
     };
 
 export interface SyncStatusState {
   pendingCount: number;
   failedCount: number;
+  conflictCount: number;
   isSyncing: boolean;
   lastError: string | null;
+  studyPlanConflict: StudyPlanConflictInfo | null;
 }
 

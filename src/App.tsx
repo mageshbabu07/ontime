@@ -79,6 +79,7 @@ const PlannerWorkspace: React.FC<{ onLogout: () => Promise<void> }> = ({
     focusAssignment,
     requestNotifications,
     retrySync,
+    resolveStudyPlanConflict,
   } = usePlanner();
 
   const pomodoroRef = useRef<HTMLDivElement | null>(null);
@@ -305,7 +306,59 @@ const PlannerWorkspace: React.FC<{ onLogout: () => Promise<void> }> = ({
             </div>
           </header>
 
-          {/* Sync failure / retry state banner */}
+          {/* Distinct unresolved study plan conflict notice (never cleared by Retry sync or online events) */}
+          {syncStatus.studyPlanConflict && (
+            <div
+              role="alert"
+              data-testid="study-plan-conflict-banner"
+              className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-semibold">
+                  Study plan sync conflict — both versions are safely preserved
+                </p>
+                <p>{syncStatus.studyPlanConflict.message}</p>
+                {syncStatus.studyPlanConflict.queuedLocalPlans &&
+                  syncStatus.studyPlanConflict.queuedLocalPlans.length > 0 && (
+                    <p className="text-[11px] text-rose-800">
+                      {syncStatus.studyPlanConflict.queuedLocalPlans.length} newer local{' '}
+                      {syncStatus.studyPlanConflict.queuedLocalPlans.length === 1
+                        ? 'edit is'
+                        : 'edits are'}{' '}
+                      also saved while this conflict awaits review.
+                    </p>
+                  )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => resolveStudyPlanConflict('keep_local')}
+                  className="inline-flex items-center rounded-lg bg-rose-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 transition-colors whitespace-nowrap"
+                >
+                  Keep my version
+                </button>
+                {syncStatus.studyPlanConflict.queuedLocalPlans &&
+                  syncStatus.studyPlanConflict.queuedLocalPlans.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => resolveStudyPlanConflict('keep_latest_local')}
+                      className="inline-flex items-center rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-900 hover:bg-rose-100 transition-colors whitespace-nowrap"
+                    >
+                      Keep latest draft
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => resolveStudyPlanConflict('keep_server')}
+                  className="inline-flex items-center rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-900 hover:bg-rose-100 transition-colors whitespace-nowrap"
+                >
+                  Use cloud version
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Sync failure / retry state banner (ordinary errors only) */}
           {syncAlertMessage && (
             <div
               role="alert"
