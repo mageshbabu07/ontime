@@ -40,7 +40,12 @@ function writeJson<T>(key: string, value: T): void {
  * Generates realistic sample assignments relative to the current date
  * so students can explore all status states right away.
  */
-export function createSampleAssignments(userId: string, now: Date = new Date()): Assignment[] {
+export function createSampleAssignments(
+  userId: string | null | undefined,
+  now: Date = new Date()
+): Assignment[] {
+  const uid = cleanStorageUid(userId);
+  if (!uid) return [];
   const formatLocal = (offsetHours: number) => {
     const d = new Date(now.getTime() + offsetHours * 60 * 60 * 1000);
     const yyyy = d.getFullYear();
@@ -55,8 +60,8 @@ export function createSampleAssignments(userId: string, now: Date = new Date()):
 
   return [
     {
-      id: `sample_1_${userId.slice(0, 6)}`,
-      userId,
+      id: `sample_1_${uid.slice(0, 6)}`,
+      userId: uid,
       subject: 'Calculus II',
       title: 'Integration by Parts Problem Set',
       description: 'Finish problems 4–18 in Section 7.1 and upload scanned work.',
@@ -67,8 +72,8 @@ export function createSampleAssignments(userId: string, now: Date = new Date()):
       updatedAt: created,
     },
     {
-      id: `sample_2_${userId.slice(0, 6)}`,
-      userId,
+      id: `sample_2_${uid.slice(0, 6)}`,
+      userId: uid,
       subject: 'Organic Chemistry',
       title: 'Lab 4 Pre-Lab Safety & Mechanism Notes',
       description: 'Draw reaction mechanism and list reagent boiling points.',
@@ -79,8 +84,8 @@ export function createSampleAssignments(userId: string, now: Date = new Date()):
       updatedAt: created,
     },
     {
-      id: `sample_3_${userId.slice(0, 6)}`,
-      userId,
+      id: `sample_3_${uid.slice(0, 6)}`,
+      userId: uid,
       subject: 'World History',
       title: 'Primary Source Response Paper',
       description: '750-word analysis comparing two 19th-century letters.',
@@ -91,8 +96,8 @@ export function createSampleAssignments(userId: string, now: Date = new Date()):
       updatedAt: created,
     },
     {
-      id: `sample_4_${userId.slice(0, 6)}`,
-      userId,
+      id: `sample_4_${uid.slice(0, 6)}`,
+      userId: uid,
       subject: 'Computer Science',
       title: 'Binary Search Tree Unit Tests',
       description: 'Achieve 100% branch coverage on insert and delete.',
@@ -103,8 +108,8 @@ export function createSampleAssignments(userId: string, now: Date = new Date()):
       updatedAt: created,
     },
     {
-      id: `sample_5_${userId.slice(0, 6)}`,
-      userId,
+      id: `sample_5_${uid.slice(0, 6)}`,
+      userId: uid,
       subject: 'Academic Writing',
       title: 'Annotated Bibliography Draft',
       description: 'Five peer-reviewed sources formatted in APA 7th.',
@@ -117,45 +122,67 @@ export function createSampleAssignments(userId: string, now: Date = new Date()):
   ];
 }
 
-export function loadLocalAssignments(userId: string): Assignment[] {
-  if (!userId) return [];
-  const raw = readJson<Assignment[]>(`${ASSIGNMENTS_PREFIX}${userId}`, []);
-  return Array.isArray(raw) ? filterOwnedAssignments(raw, userId) : [];
+export function cleanStorageUid(userId: unknown): string | null {
+  if (typeof userId !== 'string') return null;
+  const trimmed = userId.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
-export function saveLocalAssignments(userId: string, assignments: Assignment[]): void {
-  if (!userId) return;
-  writeJson(`${ASSIGNMENTS_PREFIX}${userId}`, filterOwnedAssignments(assignments, userId));
+export function loadLocalAssignments(userId: string | null | undefined): Assignment[] {
+  const uid = cleanStorageUid(userId);
+  if (!uid) return [];
+  const raw = readJson<Assignment[]>(`${ASSIGNMENTS_PREFIX}${uid}`, []);
+  return Array.isArray(raw) ? filterOwnedAssignments(raw, uid) : [];
 }
 
-export function loadLocalTodos(userId: string): TodoItem[] {
-  if (!userId) return [];
-  const raw = readJson<TodoItem[]>(`${TODOS_PREFIX}${userId}`, []);
-  return Array.isArray(raw) ? filterOwnedTodos(raw, userId) : [];
+export function saveLocalAssignments(
+  userId: string | null | undefined,
+  assignments: Assignment[]
+): void {
+  const uid = cleanStorageUid(userId);
+  if (!uid) return;
+  writeJson(`${ASSIGNMENTS_PREFIX}${uid}`, filterOwnedAssignments(assignments, uid));
 }
 
-export function saveLocalTodos(userId: string, todos: TodoItem[]): void {
-  if (!userId) return;
-  writeJson(`${TODOS_PREFIX}${userId}`, filterOwnedTodos(todos, userId));
+export function loadLocalTodos(userId: string | null | undefined): TodoItem[] {
+  const uid = cleanStorageUid(userId);
+  if (!uid) return [];
+  const raw = readJson<TodoItem[]>(`${TODOS_PREFIX}${uid}`, []);
+  return Array.isArray(raw) ? filterOwnedTodos(raw, uid) : [];
 }
 
-export function loadLocalStudyPlan(userId: string): StudyPlanResponse | null {
-  return readJson<StudyPlanResponse | null>(`${STUDY_PLAN_PREFIX}${userId}`, null);
+export function saveLocalTodos(
+  userId: string | null | undefined,
+  todos: TodoItem[]
+): void {
+  const uid = cleanStorageUid(userId);
+  if (!uid) return;
+  writeJson(`${TODOS_PREFIX}${uid}`, filterOwnedTodos(todos, uid));
+}
+
+export function loadLocalStudyPlan(
+  userId: string | null | undefined
+): StudyPlanResponse | null {
+  const uid = cleanStorageUid(userId);
+  if (!uid) return null;
+  return readJson<StudyPlanResponse | null>(`${STUDY_PLAN_PREFIX}${uid}`, null);
 }
 
 export function saveLocalStudyPlan(
-  userId: string,
+  userId: string | null | undefined,
   plan: StudyPlanResponse | null
 ): void {
+  const uid = cleanStorageUid(userId);
+  if (!uid) return;
   if (!plan) {
     try {
-      localStorage.removeItem(`${STUDY_PLAN_PREFIX}${userId}`);
+      localStorage.removeItem(`${STUDY_PLAN_PREFIX}${uid}`);
     } catch {
       // Ignore storage errors
     }
     return;
   }
-  writeJson(`${STUDY_PLAN_PREFIX}${userId}`, plan);
+  writeJson(`${STUDY_PLAN_PREFIX}${uid}`, plan);
 }
 
 export interface StoredStudyPlanMeta {
@@ -166,18 +193,25 @@ export interface StoredStudyPlanMeta {
 const STUDY_PLAN_META_PREFIX = 'sat_study_plan_meta_v1_';
 const STUDY_PLAN_BACKUP_PREFIX = 'sat_study_plan_backup_v1_';
 
-export function loadStudyPlanMeta(userId: string): StoredStudyPlanMeta {
-  return readJson<StoredStudyPlanMeta>(`${STUDY_PLAN_META_PREFIX}${userId}`, {
+export function loadStudyPlanMeta(
+  userId: string | null | undefined
+): StoredStudyPlanMeta {
+  const defaultMeta: StoredStudyPlanMeta = {
     serverVersion: null,
     serverExists: undefined,
-  });
+  };
+  const uid = cleanStorageUid(userId);
+  if (!uid) return defaultMeta;
+  return readJson<StoredStudyPlanMeta>(`${STUDY_PLAN_META_PREFIX}${uid}`, defaultMeta);
 }
 
 export function saveStudyPlanMeta(
-  userId: string,
+  userId: string | null | undefined,
   meta: StoredStudyPlanMeta
 ): void {
-  writeJson(`${STUDY_PLAN_META_PREFIX}${userId}`, meta);
+  const uid = cleanStorageUid(userId);
+  if (!uid) return;
+  writeJson(`${STUDY_PLAN_META_PREFIX}${uid}`, meta);
 }
 
 export interface StoredStudyPlanConflictBackup {
@@ -189,52 +223,69 @@ export interface StoredStudyPlanConflictBackup {
 }
 
 export function loadStudyPlanConflictBackups(
-  userId: string
+  userId: string | null | undefined
 ): StoredStudyPlanConflictBackup[] {
-  if (!userId) return [];
+  const uid = cleanStorageUid(userId);
+  if (!uid) return [];
   const raw = readJson<StoredStudyPlanConflictBackup[]>(
-    `${STUDY_PLAN_BACKUP_PREFIX}${userId}`,
+    `${STUDY_PLAN_BACKUP_PREFIX}${uid}`,
     []
   );
   if (!Array.isArray(raw)) return [];
-  return raw.filter((entry) => !entry.ownerUid || entry.ownerUid === userId);
+  return raw.filter((entry) => !entry.ownerUid || entry.ownerUid === uid);
 }
 
 export function appendStudyPlanConflictBackup(
-  userId: string,
+  userId: string | null | undefined,
   entry: StoredStudyPlanConflictBackup
 ): void {
-  if (!userId) return;
-  if (entry.ownerUid && entry.ownerUid !== userId) return;
+  const uid = cleanStorageUid(userId);
+  if (!uid) return;
+  if (entry.ownerUid && entry.ownerUid !== uid) return;
   const existing = readJson<StoredStudyPlanConflictBackup[]>(
-    `${STUDY_PLAN_BACKUP_PREFIX}${userId}`,
+    `${STUDY_PLAN_BACKUP_PREFIX}${uid}`,
     []
   );
   const safeExisting = Array.isArray(existing) ? existing : [];
-  const stamped: StoredStudyPlanConflictBackup = { ...entry, ownerUid: userId };
+  const stamped: StoredStudyPlanConflictBackup = { ...entry, ownerUid: uid };
   const next = [stamped, ...safeExisting].slice(0, 10);
-  writeJson(`${STUDY_PLAN_BACKUP_PREFIX}${userId}`, next);
+  writeJson(`${STUDY_PLAN_BACKUP_PREFIX}${uid}`, next);
 }
 
-export function loadSyncQueue(userId: string): PendingSyncOperation[] {
-  return readJson<PendingSyncOperation[]>(`${SYNC_QUEUE_PREFIX}${userId}`, []);
+export function loadSyncQueue(
+  userId: string | null | undefined
+): PendingSyncOperation[] {
+  const uid = cleanStorageUid(userId);
+  if (!uid) return [];
+  return readJson<PendingSyncOperation[]>(`${SYNC_QUEUE_PREFIX}${uid}`, []);
 }
 
 export function saveSyncQueue(
-  userId: string,
+  userId: string | null | undefined,
   queue: PendingSyncOperation[]
 ): void {
-  writeJson(`${SYNC_QUEUE_PREFIX}${userId}`, queue);
+  const uid = cleanStorageUid(userId);
+  if (!uid) return;
+  writeJson(`${SYNC_QUEUE_PREFIX}${uid}`, queue);
 }
 
-export function getNotifiedMap(userId: string): Record<string, string> {
-  return readJson<Record<string, string>>(`${NOTIFIED_PREFIX}${userId}`, {});
+export function getNotifiedMap(
+  userId: string | null | undefined
+): Record<string, string> {
+  const uid = cleanStorageUid(userId);
+  if (!uid) return {};
+  return readJson<Record<string, string>>(`${NOTIFIED_PREFIX}${uid}`, {});
 }
 
-export function markAssignmentNotified(userId: string, assignmentId: string): void {
-  const map = getNotifiedMap(userId);
-  map[assignmentId] = new Date().toISOString();
-  writeJson(`${NOTIFIED_PREFIX}${userId}`, map);
+export function markAssignmentNotified(
+  userId: string | null | undefined,
+  assignmentId: string
+): void {
+  const uid = cleanStorageUid(userId);
+  if (!uid || typeof assignmentId !== 'string' || !assignmentId.trim()) return;
+  const map = getNotifiedMap(uid);
+  map[assignmentId.trim()] = new Date().toISOString();
+  writeJson(`${NOTIFIED_PREFIX}${uid}`, map);
 }
 
 export interface StoredPomodoroStats {
@@ -243,25 +294,32 @@ export interface StoredPomodoroStats {
   lastSessionDate: string;
 }
 
-export function loadPomodoroStats(userId: string): StoredPomodoroStats {
-  return readJson<StoredPomodoroStats>(`${POMODORO_PREFIX}${userId}`, {
+export function loadPomodoroStats(
+  userId: string | null | undefined
+): StoredPomodoroStats {
+  const defaultStats: StoredPomodoroStats = {
     completedSessions: 0,
     totalFocusMinutes: 0,
     lastSessionDate: '',
-  });
+  };
+  const uid = cleanStorageUid(userId);
+  if (!uid) return defaultStats;
+  return readJson<StoredPomodoroStats>(`${POMODORO_PREFIX}${uid}`, defaultStats);
 }
 
 export function savePomodoroStats(
-  userId: string,
+  userId: string | null | undefined,
   stats: StoredPomodoroStats
 ): void {
-  if (!userId) return;
-  writeJson(`${POMODORO_PREFIX}${userId}`, stats);
+  const uid = cleanStorageUid(userId);
+  if (!uid) return;
+  writeJson(`${POMODORO_PREFIX}${uid}`, stats);
 }
 
 export function loadChatHistory(userId: string | null | undefined): ChatMessage[] {
-  if (!userId) return [];
-  const raw = readJson<ChatMessage[]>(`${CHAT_PREFIX}${userId}`, []);
+  const uid = cleanStorageUid(userId);
+  if (!uid) return [];
+  const raw = readJson<ChatMessage[]>(`${CHAT_PREFIX}${uid}`, []);
   return Array.isArray(raw) ? raw : [];
 }
 
@@ -269,7 +327,9 @@ export function saveChatHistory(
   userId: string | null | undefined,
   messages: ChatMessage[]
 ): void {
-  if (!userId) return;
-  writeJson(`${CHAT_PREFIX}${userId}`, messages);
+  const uid = cleanStorageUid(userId);
+  if (!uid) return;
+  writeJson(`${CHAT_PREFIX}${uid}`, messages);
 }
+
 

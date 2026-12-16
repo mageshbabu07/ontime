@@ -23,15 +23,24 @@ import {
 } from './sessionIsolation';
 import {
   appendStudyPlanConflictBackup,
+  cleanStorageUid,
+  createSampleAssignments,
+  getNotifiedMap,
   loadChatHistory,
   loadLocalAssignments,
+  loadLocalStudyPlan,
   loadLocalTodos,
+  loadPomodoroStats,
   loadStudyPlanConflictBackups,
+  loadStudyPlanMeta,
   loadSyncQueue,
+  markAssignmentNotified,
   saveChatHistory,
   saveLocalAssignments,
+  saveLocalStudyPlan,
   saveLocalTodos,
   savePomodoroStats,
+  saveStudyPlanMeta,
   saveSyncQueue,
 } from './storage';
 import {
@@ -869,3 +878,210 @@ test('Scenario 15: Null auth during initialization never reads or writes guest s
   assert.deepEqual(filterOwnedAssignments([makeAssignment('a1', 'student-a')], ''), []);
   assert.deepEqual(filterOwnedTodos([makeTodo('t1', 'student-a')], ''), []);
 });
+
+test('Scenario 16: Empty, null, undefined, or whitespace UID reads return safe defaults without creating keys', () => {
+  const invalidUids = ['', '   ', null, undefined];
+
+  for (const badUid of invalidUids) {
+    // 1. loadLocalStudyPlan
+    assert.equal(loadLocalStudyPlan(badUid), null);
+    // 2. loadStudyPlanMeta
+    assert.deepEqual(loadStudyPlanMeta(badUid), {
+      serverVersion: null,
+      serverExists: undefined,
+    });
+    // 3. loadSyncQueue
+    assert.deepEqual(loadSyncQueue(badUid), []);
+    // 4. getNotifiedMap
+    assert.deepEqual(getNotifiedMap(badUid), {});
+    // 5. loadPomodoroStats
+    assert.deepEqual(loadPomodoroStats(badUid), {
+      completedSessions: 0,
+      totalFocusMinutes: 0,
+      lastSessionDate: '',
+    });
+    // 6. loadLocalAssignments
+    assert.deepEqual(loadLocalAssignments(badUid), []);
+    // 7. loadLocalTodos
+    assert.deepEqual(loadLocalTodos(badUid), []);
+    // 8. loadStudyPlanConflictBackups
+    assert.deepEqual(loadStudyPlanConflictBackups(badUid), []);
+    // 9. loadChatHistory
+    assert.deepEqual(loadChatHistory(badUid), []);
+    // 10. createSampleAssignments
+    assert.deepEqual(createSampleAssignments(badUid), []);
+  }
+
+  // Verify that no keys were created in localStorage
+  assert.deepEqual(mockStorage.keys(), []);
+});
+
+test('Scenario 17: Empty, null, undefined, or whitespace UID writes perform no storage writes', () => {
+  const invalidUids = ['', '   ', null, undefined];
+  const samplePlan = makePlan('Unsaved');
+  const sampleOp: PendingSyncOperation = {
+    key: assignmentOpKey('x1'),
+    kind: 'assignment_upsert',
+    assignment: makeAssignment('x1', 'x'),
+    isNew: true,
+    queuedAt: '2026-12-16T00:00:00.000Z',
+  };
+
+  for (const badUid of invalidUids) {
+    saveLocalStudyPlan(badUid, samplePlan);
+    saveLocalStudyPlan(badUid, null);
+    saveStudyPlanMeta(badUid, { serverVersion: '123', serverExists: true });
+    saveSyncQueue(badUid, [sampleOp]);
+    markAssignmentNotified(badUid, 'assign-1');
+    savePomodoroStats(badUid, {
+      completedSessions: 10,
+      totalFocusMinutes: 250,
+      lastSessionDate: '2026-12-16',
+    });
+    saveLocalAssignments(badUid, [makeAssignment('a1', 'x')]);
+    saveLocalTodos(badUid, [makeTodo('t1', 'x')]);
+    saveChatHistory(badUid, [makeChat('m1', 'hi')]);
+    appendStudyPlanConflictBackup(badUid, {
+      savedAt: '2026-12-16T00:00:00.000Z',
+      resolution: 'keep_local',
+      keptPlan: samplePlan,
+      discardedPlans: [],
+    });
+  }
+
+  // Verify zero writes were performed and no keys exist
+  assert.deepEqual(mockStorage.keys(), []);
+  assert.equal(mockStorage.getItem('sat_study_plan_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_study_plan_meta_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_sync_queue_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_notified_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_pomodoro_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_assignments_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_todos_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_chat_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_study_plan_backup_v1_'), null);
+});
+
+test('Scenario 18: Student A and Student B storage read/write isolation across all helpers', () => {
+  const uidA = 'student-alpha';
+  const uidB = 'student-beta';
+
+  const planA = makePlan('Alpha Plan');
+  const planB = makePlan('Beta Plan');
+  const metaA = { serverVersion: 'alpha-v1', serverExists: true };
+  const metaB = { serverVersion: 'beta-v1', serverExists: true };
+  const queueA: PendingSyncOperation[] = [
+    {
+      key: assignmentOpKey('alpha-1'),
+      ownerUid: uidA,
+      kind: 'assignment_upsert',
+      assignment: makeAssignment('alpha-1', uidA),
+      isNew: true,
+      queuedAt: '2026-12-16T01:00:00.000Z',
+    },
+  ];
+  const queueB: PendingSyncOperation[] = [
+    {
+      key: assignmentOpKey('beta-1'),
+      ownerUid: uidB,
+      kind: 'assignment_upsert',
+      assignment: makeAssignment('beta-1', uidB),
+      isNew: true,
+      queuedAt: '2026-12-16T02:00:00.000Z',
+    },
+  ];
+  const pomodoroA = {
+    completedSessions: 7,
+    totalFocusMinutes: 175,
+    lastSessionDate: '2026-12-16',
+  };
+  const pomodoroB = {
+    completedSessions: 2,
+    totalFocusMinutes: 50,
+    lastSessionDate: '2026-12-16',
+  };
+
+  // Write Student A data
+  saveLocalStudyPlan(uidA, planA);
+  saveStudyPlanMeta(uidA, metaA);
+  saveSyncQueue(uidA, queueA);
+  markAssignmentNotified(uidA, 'alpha-assign-1');
+  savePomodoroStats(uidA, pomodoroA);
+  saveLocalAssignments(uidA, [makeAssignment('alpha-1', uidA)]);
+  saveLocalTodos(uidA, [makeTodo('todo-alpha', uidA)]);
+  saveChatHistory(uidA, [makeChat('chat-alpha', 'Alpha private note')]);
+
+  // Write Student B data
+  saveLocalStudyPlan(uidB, planB);
+  saveStudyPlanMeta(uidB, metaB);
+  saveSyncQueue(uidB, queueB);
+  markAssignmentNotified(uidB, 'beta-assign-1');
+  savePomodoroStats(uidB, pomodoroB);
+  saveLocalAssignments(uidB, [makeAssignment('beta-1', uidB)]);
+  saveLocalTodos(uidB, [makeTodo('todo-beta', uidB)]);
+  saveChatHistory(uidB, [makeChat('chat-beta', 'Beta private note')]);
+
+  // Assert Student A reads return ONLY Student A's data
+  assert.equal(loadLocalStudyPlan(uidA)?.summary, 'Plan Alpha Plan');
+  assert.deepEqual(loadStudyPlanMeta(uidA), metaA);
+  assert.equal(loadSyncQueue(uidA)[0]?.key, assignmentOpKey('alpha-1'));
+  assert.ok(getNotifiedMap(uidA)['alpha-assign-1']);
+  assert.equal(getNotifiedMap(uidA)['beta-assign-1'], undefined);
+  assert.deepEqual(loadPomodoroStats(uidA), pomodoroA);
+  assert.equal(loadLocalAssignments(uidA)[0]?.id, 'alpha-1');
+  assert.equal(loadLocalTodos(uidA)[0]?.id, 'todo-alpha');
+  assert.equal(loadChatHistory(uidA)[0]?.text, 'Alpha private note');
+
+  // Assert Student B reads return ONLY Student B's data
+  assert.equal(loadLocalStudyPlan(uidB)?.summary, 'Plan Beta Plan');
+  assert.deepEqual(loadStudyPlanMeta(uidB), metaB);
+  assert.equal(loadSyncQueue(uidB)[0]?.key, assignmentOpKey('beta-1'));
+  assert.ok(getNotifiedMap(uidB)['beta-assign-1']);
+  assert.equal(getNotifiedMap(uidB)['alpha-assign-1'], undefined);
+  assert.deepEqual(loadPomodoroStats(uidB), pomodoroB);
+  assert.equal(loadLocalAssignments(uidB)[0]?.id, 'beta-1');
+  assert.equal(loadLocalTodos(uidB)[0]?.id, 'todo-beta');
+  assert.equal(loadChatHistory(uidB)[0]?.text, 'Beta private note');
+
+  // Verify exact key names in localStorage
+  const expectedKeys = [
+    `sat_study_plan_v1_${uidA}`,
+    `sat_study_plan_meta_v1_${uidA}`,
+    `sat_sync_queue_v1_${uidA}`,
+    `sat_notified_v1_${uidA}`,
+    `sat_pomodoro_v1_${uidA}`,
+    `sat_assignments_v1_${uidA}`,
+    `sat_todos_v1_${uidA}`,
+    `sat_chat_v1_${uidA}`,
+    `sat_study_plan_v1_${uidB}`,
+    `sat_study_plan_meta_v1_${uidB}`,
+    `sat_sync_queue_v1_${uidB}`,
+    `sat_notified_v1_${uidB}`,
+    `sat_pomodoro_v1_${uidB}`,
+    `sat_assignments_v1_${uidB}`,
+    `sat_todos_v1_${uidB}`,
+    `sat_chat_v1_${uidB}`,
+  ];
+  for (const k of expectedKeys) {
+    assert.ok(mockStorage.getItem(k) !== null, `Expected key ${k} to exist`);
+  }
+  // Verify no shared or guest keys were created
+  assert.equal(mockStorage.getItem('sat_study_plan_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_sync_queue_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_notified_v1_'), null);
+  assert.equal(mockStorage.getItem('sat_pomodoro_v1_'), null);
+});
+
+test('Scenario 19: cleanStorageUid trims whitespace and rejects non-string or blank values', () => {
+  assert.equal(cleanStorageUid('student_123'), 'student_123');
+  assert.equal(cleanStorageUid('   student_456   '), 'student_456');
+  assert.equal(cleanStorageUid(''), null);
+  assert.equal(cleanStorageUid('   '), null);
+  assert.equal(cleanStorageUid('\t\n'), null);
+  assert.equal(cleanStorageUid(null), null);
+  assert.equal(cleanStorageUid(undefined), null);
+  assert.equal(cleanStorageUid(123), null);
+  assert.equal(cleanStorageUid({}), null);
+  assert.equal(cleanStorageUid(false), null);
+});
+
