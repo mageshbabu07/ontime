@@ -1,5 +1,6 @@
 import type { ActionCodeSettings } from 'firebase/auth';
 import type { StudentUser } from '../types';
+import { sanitizeUiErrorMessage } from './errorSanitization';
 
 export const AUTH_NAME_MAX_LENGTH = 80;
 export const AUTH_EMAIL_MAX_LENGTH = 160;
@@ -39,16 +40,71 @@ export function buildVerificationActionCodeSettings(origin?: string): ActionCode
 }
 
 /**
+ * Restricts an auth `continueUrl` parameter to safe same-origin HTTP(S) URLs
+ * or relative app paths (blocking open redirects and javascript:/data: URIs).
+ */
+export function sanitizeSameOriginContinueUrl(
+  raw: string | null | undefined,
+  expectedOrigin?: string
+): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1F\x7F]/.test(trimmed)) {
+    return null;
+  }
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+      return null;
+    }
+    return trimmed;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+
+  const baseOrigin = (
+    expectedOrigin ?? (typeof window !== 'undefined' ? window.location.origin : '')
+  ).trim();
+  if (!baseOrigin) {
+    return null;
+  }
+
+  try {
+    const resolvedBase = new URL(baseOrigin);
+    if (parsed.origin !== resolvedBase.origin) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Detects whether the current URL is the custom verification page or carries a
  * Firebase email verification action code (`mode=verifyEmail&oobCode=...`).
  */
-export function parseEmailActionParams(pathname: string, search: string): EmailActionParams {
+export function parseEmailActionParams(
+  pathname: string,
+  search: string,
+  origin?: string
+): EmailActionParams {
   const cleanPath = pathname.replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(search);
   const mode = params.get('mode');
   const rawCode = params.get('oobCode');
   const oobCode = rawCode ? rawCode.trim() || null : null;
-  const continueUrl = params.get('continueUrl');
+  const continueUrl = sanitizeSameOriginContinueUrl(
+    params.get('continueUrl'),
+    origin
+  );
 
   const isVerifyRoute =
     cleanPath === VERIFY_EMAIL_PATH ||
@@ -189,7 +245,10 @@ export function formatFirebaseAuthError(error: unknown): string {
   }
 
   if (error instanceof Error && error.message) {
-    return error.message;
+    return sanitizeUiErrorMessage(
+      error.message,
+      'Authentication failed. Please try again.'
+    );
   }
   return 'Authentication failed. Please try again.';
 }

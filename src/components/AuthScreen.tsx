@@ -659,10 +659,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    const expectedUid = auth.currentUser?.uid ?? null;
+    if (!expectedUid) {
+      setFormError('Session expired. Please sign in again to check verification.');
+      return;
+    }
+
     setVerifyLoading(true);
     try {
       const status = await checkEmailVerificationStatus();
-      if (status.verified && status.student) {
+      if (auth.currentUser?.uid !== expectedUid) {
+        return;
+      }
+      if (status.verified && status.student && status.student.uid === expectedUid) {
         setJustVerifiedStudent(status.student);
         return;
       }
@@ -674,7 +683,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         'Email is not verified yet. Please click the verification link in your inbox, then check again.'
       );
     } catch (error) {
-      setFormError(formatFirebaseAuthError(error));
+      if (auth.currentUser?.uid === expectedUid) {
+        setFormError(formatFirebaseAuthError(error));
+      }
     } finally {
       setVerifyLoading(false);
     }
@@ -688,14 +699,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    const expectedUid = auth.currentUser?.uid ?? null;
+    if (!expectedUid) {
+      setFormError('No active unverified session. Please sign in first.');
+      return;
+    }
+
     setResendLoading(true);
     try {
       await resendVerificationEmail();
+      if (auth.currentUser?.uid !== expectedUid) {
+        return;
+      }
       setVerifyNotice(
         `Verification email resent to ${targetEmail || 'your inbox'}.`
       );
     } catch (error) {
-      setFormError(formatFirebaseAuthError(error));
+      if (auth.currentUser?.uid === expectedUid) {
+        setFormError(formatFirebaseAuthError(error));
+      }
     } finally {
       setResendLoading(false);
     }

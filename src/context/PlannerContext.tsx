@@ -38,6 +38,7 @@ import {
   filterAssignments,
   getDeadlineStatus,
   isDueWithin24Hours,
+  isValidFirestoreId,
   sortAssignmentsByDueDate,
 } from '../utils/assignments';
 import {
@@ -77,6 +78,8 @@ import {
   isOperationOwnedByUid,
 } from '../utils/sessionIsolation';
 import { createTodoItem, getTodoMetrics, sortTodos } from '../utils/todos';
+import { sanitizeUiErrorMessage } from '../utils/errorSanitization';
+import { generateSecureId } from '../utils/random';
 import {
   createInitialPlannerState,
   plannerReducer,
@@ -339,7 +342,10 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
         dispatch({
           type: 'SET_SUBSCRIPTION_ERROR',
           expectedUid: listenerUid,
-          error: err.message,
+          error: sanitizeUiErrorMessage(
+            err?.message,
+            'Cloud sync encountered an issue. Working from your saved device copy.'
+          ),
         });
       }
     );
@@ -359,7 +365,10 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
         dispatch({
           type: 'SET_SUBSCRIPTION_ERROR',
           expectedUid: listenerUid,
-          error: err.message,
+          error: sanitizeUiErrorMessage(
+            err?.message,
+            'Cloud sync encountered an issue. Working from your saved device copy.'
+          ),
         });
       }
     );
@@ -379,7 +388,10 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
         dispatch({
           type: 'SET_SUBSCRIPTION_ERROR',
           expectedUid: listenerUid,
-          error: err.message,
+          error: sanitizeUiErrorMessage(
+            err?.message,
+            'Cloud sync encountered an issue. Working from your saved device copy.'
+          ),
         });
       }
     );
@@ -402,7 +414,10 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
         dispatch({
           type: 'SET_SUBSCRIPTION_ERROR',
           expectedUid: listenerUid,
-          error: err.message,
+          error: sanitizeUiErrorMessage(
+            err?.message,
+            'Cloud sync encountered an issue. Working from your saved device copy.'
+          ),
         });
       }
     );
@@ -529,8 +544,9 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
               },
             });
           } else if (!isRetryableNetworkError(error)) {
-            const message =
+            const rawMessage =
               error instanceof Error ? error.message : 'Cloud sync failed.';
+            const message = sanitizeUiErrorMessage(rawMessage, 'Cloud sync failed.');
             dispatch({
               type: 'SYNC_OP_FAILED',
               expectedUid: runUid,
@@ -809,7 +825,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
             updatedAt: timestamp,
           }
         : {
-            id: `asg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            id: generateSecureId('asg', Date.now(), 8),
             userId: user.uid,
             subject: input.subject,
             title: input.title,
@@ -862,7 +878,7 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
   );
 
   const loadSampleAssignments = useCallback(() => {
-    if (!user || hydratedUidRef.current !== user.uid) return;
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
     const samples = createSampleAssignments(user.uid);
     dispatch({
       type: 'ASSIGNMENTS_SAMPLES_LOADED',
@@ -870,11 +886,11 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       samples,
       queuedAt: new Date().toISOString(),
     });
-  }, [user]);
+  }, [user, state.activeUid]);
 
   const addTodo = useCallback(
     (text: string) => {
-      if (!user || hydratedUidRef.current !== user.uid) return;
+      if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
       const now = new Date();
       const todo = createTodoItem(user.uid, text, now);
       dispatch({
@@ -884,12 +900,12 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
         queuedAt: now.toISOString(),
       });
     },
-    [user]
+    [user, state.activeUid]
   );
 
   const toggleTodo = useCallback(
     (todo: TodoItem) => {
-      if (!user || hydratedUidRef.current !== user.uid || todo.userId !== user.uid) return;
+      if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid || todo.userId !== user.uid) return;
       const timestamp = new Date().toISOString();
       dispatch({
         type: 'TODO_TOGGLED',
@@ -900,12 +916,15 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
         queuedAt: timestamp,
       });
     },
-    [user]
+    [user, state.activeUid]
   );
 
   const deleteTodo = useCallback(
     (todoId: string) => {
-      if (!user || hydratedUidRef.current !== user.uid) return;
+      if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
+      if (!isValidFirestoreId(todoId)) return;
+      const target = state.todos.find((t) => t.id === todoId);
+      if (target && target.userId !== user.uid) return;
       dispatch({
         type: 'TODO_DELETED',
         expectedUid: user.uid,
@@ -913,17 +932,17 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
         queuedAt: new Date().toISOString(),
       });
     },
-    [user]
+    [user, state.activeUid, state.todos]
   );
 
   const clearCompletedTodos = useCallback(() => {
-    if (!user || hydratedUidRef.current !== user.uid) return;
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
     dispatch({
       type: 'TODOS_CLEARED_COMPLETED',
       expectedUid: user.uid,
       queuedAt: new Date().toISOString(),
     });
-  }, [user]);
+  }, [user, state.activeUid]);
 
   const saveStudyPlan = useCallback(
     (plan: StudyPlanResponse) => {
@@ -987,9 +1006,21 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     dispatch({ type: 'POMODORO_SELECT_ASSIGNMENT', assignmentId });
   }, []);
 
-  const focusAssignment = useCallback((assignment: Assignment) => {
-    dispatch({ type: 'POMODORO_FOCUS_ASSIGNMENT', assignmentId: assignment.id });
-  }, []);
+  const focusAssignment = useCallback(
+    (assignment: Assignment) => {
+      if (
+        !user ||
+        hydratedUidRef.current !== user.uid ||
+        state.activeUid !== user.uid ||
+        assignment.userId !== user.uid ||
+        !isValidFirestoreId(assignment.id)
+      ) {
+        return;
+      }
+      dispatch({ type: 'POMODORO_FOCUS_ASSIGNMENT', assignmentId: assignment.id });
+    },
+    [user, state.activeUid]
+  );
 
   const requestNotifications = useCallback(async () => {
     if (!user || typeof window === 'undefined' || !('Notification' in window)) return;
@@ -1005,9 +1036,9 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
   }, [user]);
 
   const retrySync = useCallback(() => {
-    if (!user || hydratedUidRef.current !== user.uid) return;
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
     dispatch({ type: 'SYNC_RETRY_REQUESTED', expectedUid: user.uid });
-  }, [user]);
+  }, [user, state.activeUid]);
 
   const value = useMemo<PlannerContextValue>(
     () => ({

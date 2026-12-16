@@ -9,6 +9,7 @@ import {
   filterOwnedAssignments,
   filterOwnedTodos,
 } from './sessionIsolation';
+import { sanitizeUiErrorMessage } from './errorSanitization';
 
 const ASSIGNMENTS_PREFIX = 'sat_assignments_v1_';
 const TODOS_PREFIX = 'sat_todos_v1_';
@@ -18,11 +19,47 @@ const NOTIFIED_PREFIX = 'sat_notified_v1_';
 const POMODORO_PREFIX = 'sat_pomodoro_v1_';
 const CHAT_PREFIX = 'sat_chat_v1_';
 
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const STORAGE_UID_MAX_LENGTH = 128;
+const DATE_YYYY_MM_DD_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/;
+const VALID_SYNC_OP_KINDS = new Set<PendingSyncOperation['kind']>([
+  'assignment_upsert',
+  'assignment_toggle',
+  'assignment_delete',
+  'todo_upsert',
+  'todo_toggle',
+  'todo_delete',
+  'pomodoro_stats_save',
+  'study_plan_save',
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function sanitizeDeserializedValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeDeserializedValue(item));
+  }
+  if (!isPlainRecord(value)) {
+    return value;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (UNSAFE_OBJECT_KEYS.has(key)) {
+      continue;
+    }
+    clean[key] = sanitizeDeserializedValue(value[key]);
+  }
+  return clean;
+}
+
 function readJson<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
     if (!raw) return fallback;
-    return JSON.parse(raw) as T;
+    const parsed = JSON.parse(raw) as unknown;
+    return sanitizeDeserializedValue(parsed) as T;
   } catch {
     return fallback;
   }
@@ -125,14 +162,111 @@ export function createSampleAssignments(
 export function cleanStorageUid(userId: unknown): string | null {
   if (typeof userId !== 'string') return null;
   const trimmed = userId.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  if (!trimmed || trimmed.length > STORAGE_UID_MAX_LENGTH) return null;
+  if (
+    UNSAFE_OBJECT_KEYS.has(trimmed) ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    /[\x00-\x1F\x7F]/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function normalizeStoredAssignment(raw: unknown): Assignment | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
+  if (typeof raw.subject !== 'string' || typeof raw.title !== 'string') return null;
+  if (typeof raw.dueDate !== 'string' || typeof raw.completed !== 'boolean') return null;
+  const priority =
+    raw.priority === 'low' || raw.priority === 'medium' || raw.priority === 'high'
+      ? raw.priority
+      : 'medium';
+  return {
+    id: raw.id.trim(),
+    userId: typeof raw.userId === 'string' ? raw.userId.trim() : '',
+    subject: raw.subject,
+    title: raw.title,
+    description: typeof raw.description === 'string' ? raw.description : '',
+    dueDate: raw.dueDate,
+    priority,
+    completed: raw.completed,
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+  };
+}
+
+function normalizeStoredTodo(raw: unknown): TodoItem | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.id !== 'string' || !raw.id.trim()) return null;
+  if (typeof raw.text !== 'string' || typeof raw.completed !== 'boolean') return null;
+  return {
+    id: raw.id.trim(),
+    userId: typeof raw.userId === 'string' ? raw.userId.trim() : '',
+    text: raw.text,
+    completed: raw.completed,
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+  };
+}
+
+function normalizeStoredStudyPlan(raw: unknown): StudyPlanResponse | null {
+  if (!isPlainRecord(raw)) return null;
+  if (!Array.isArray(raw.days) || raw.days.length === 0 || raw.days.length > 50) {
+    return null;
+  }
+  const normalizedDays: StudyPlanResponse['days'] = [];
+  for (const dayItem of raw.days) {
+    if (!isPlainRecord(dayItem)) return null;
+    if (typeof dayItem.day !== 'string' || !dayItem.day.trim()) return null;
+    if (!Array.isArray(dayItem.tasks) || dayItem.tasks.length > 20) return null;
+
+    const normalizedTasks: StudyPlanResponse['days'][number]['tasks'] = [];
+    for (const taskItem of dayItem.tasks) {
+      if (!isPlainRecord(taskItem)) return null;
+      if (
+        typeof taskItem.assignmentTitle !== 'string' ||
+        !taskItem.assignmentTitle.trim() ||
+        typeof taskItem.subject !== 'string' ||
+        !taskItem.subject.trim() ||
+        typeof taskItem.duration !== 'string' ||
+        !taskItem.duration.trim()
+      ) {
+        return null;
+      }
+      normalizedTasks.push({
+        assignmentTitle: taskItem.assignmentTitle,
+        subject: taskItem.subject,
+        duration: taskItem.duration,
+        tip: typeof taskItem.tip === 'string' ? taskItem.tip : '',
+      });
+    }
+
+    normalizedDays.push({
+      day: dayItem.day,
+      dateLabel: typeof dayItem.dateLabel === 'string' ? dayItem.dateLabel : '',
+      focus: typeof dayItem.focus === 'string' ? dayItem.focus : '',
+      tasks: normalizedTasks,
+    });
+  }
+
+  return {
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    days: normalizedDays,
+  };
 }
 
 export function loadLocalAssignments(userId: string | null | undefined): Assignment[] {
   const uid = cleanStorageUid(userId);
   if (!uid) return [];
-  const raw = readJson<Assignment[]>(`${ASSIGNMENTS_PREFIX}${uid}`, []);
-  return Array.isArray(raw) ? filterOwnedAssignments(raw, uid) : [];
+  const raw = readJson<unknown>(`${ASSIGNMENTS_PREFIX}${uid}`, []);
+  if (!Array.isArray(raw)) return [];
+  const valid = raw
+    .map((item) => normalizeStoredAssignment(item))
+    .filter((item): item is Assignment => item !== null);
+  return filterOwnedAssignments(valid, uid);
 }
 
 export function saveLocalAssignments(
@@ -147,8 +281,12 @@ export function saveLocalAssignments(
 export function loadLocalTodos(userId: string | null | undefined): TodoItem[] {
   const uid = cleanStorageUid(userId);
   if (!uid) return [];
-  const raw = readJson<TodoItem[]>(`${TODOS_PREFIX}${uid}`, []);
-  return Array.isArray(raw) ? filterOwnedTodos(raw, uid) : [];
+  const raw = readJson<unknown>(`${TODOS_PREFIX}${uid}`, []);
+  if (!Array.isArray(raw)) return [];
+  const valid = raw
+    .map((item) => normalizeStoredTodo(item))
+    .filter((item): item is TodoItem => item !== null);
+  return filterOwnedTodos(valid, uid);
 }
 
 export function saveLocalTodos(
@@ -165,7 +303,8 @@ export function loadLocalStudyPlan(
 ): StudyPlanResponse | null {
   const uid = cleanStorageUid(userId);
   if (!uid) return null;
-  return readJson<StudyPlanResponse | null>(`${STUDY_PLAN_PREFIX}${uid}`, null);
+  const raw = readJson<unknown>(`${STUDY_PLAN_PREFIX}${uid}`, null);
+  return normalizeStoredStudyPlan(raw);
 }
 
 export function saveLocalStudyPlan(
@@ -202,7 +341,12 @@ export function loadStudyPlanMeta(
   };
   const uid = cleanStorageUid(userId);
   if (!uid) return defaultMeta;
-  return readJson<StoredStudyPlanMeta>(`${STUDY_PLAN_META_PREFIX}${uid}`, defaultMeta);
+  const raw = readJson<unknown>(`${STUDY_PLAN_META_PREFIX}${uid}`, null);
+  if (!isPlainRecord(raw)) return defaultMeta;
+  return {
+    serverVersion: typeof raw.serverVersion === 'string' ? raw.serverVersion : null,
+    serverExists: typeof raw.serverExists === 'boolean' ? raw.serverExists : undefined,
+  };
 }
 
 export function saveStudyPlanMeta(
@@ -222,17 +366,46 @@ export interface StoredStudyPlanConflictBackup {
   discardedPlans: StudyPlanResponse[];
 }
 
+function normalizeConflictBackupEntry(
+  raw: unknown,
+  uid: string
+): StoredStudyPlanConflictBackup | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.ownerUid === 'string' && raw.ownerUid && raw.ownerUid !== uid) {
+    return null;
+  }
+  if (raw.resolution !== 'keep_local' && raw.resolution !== 'keep_server') {
+    return null;
+  }
+  const savedAt = typeof raw.savedAt === 'string' ? raw.savedAt : '';
+  if (!savedAt) return null;
+  const keptPlan =
+    raw.keptPlan === null ? null : normalizeStoredStudyPlan(raw.keptPlan);
+  if (raw.keptPlan !== null && !keptPlan) return null;
+  if (!Array.isArray(raw.discardedPlans)) return null;
+  const discardedPlans = raw.discardedPlans
+    .map((p) => normalizeStoredStudyPlan(p))
+    .filter((p): p is StudyPlanResponse => p !== null);
+
+  return {
+    ...(typeof raw.ownerUid === 'string' && raw.ownerUid ? { ownerUid: raw.ownerUid } : {}),
+    savedAt,
+    resolution: raw.resolution,
+    keptPlan,
+    discardedPlans,
+  };
+}
+
 export function loadStudyPlanConflictBackups(
   userId: string | null | undefined
 ): StoredStudyPlanConflictBackup[] {
   const uid = cleanStorageUid(userId);
   if (!uid) return [];
-  const raw = readJson<StoredStudyPlanConflictBackup[]>(
-    `${STUDY_PLAN_BACKUP_PREFIX}${uid}`,
-    []
-  );
+  const raw = readJson<unknown>(`${STUDY_PLAN_BACKUP_PREFIX}${uid}`, []);
   if (!Array.isArray(raw)) return [];
-  return raw.filter((entry) => !entry.ownerUid || entry.ownerUid === uid);
+  return raw
+    .map((entry) => normalizeConflictBackupEntry(entry, uid))
+    .filter((entry): entry is StoredStudyPlanConflictBackup => entry !== null);
 }
 
 export function appendStudyPlanConflictBackup(
@@ -242,14 +415,115 @@ export function appendStudyPlanConflictBackup(
   const uid = cleanStorageUid(userId);
   if (!uid) return;
   if (entry.ownerUid && entry.ownerUid !== uid) return;
-  const existing = readJson<StoredStudyPlanConflictBackup[]>(
-    `${STUDY_PLAN_BACKUP_PREFIX}${uid}`,
-    []
-  );
-  const safeExisting = Array.isArray(existing) ? existing : [];
+  const safeExisting = loadStudyPlanConflictBackups(uid);
   const stamped: StoredStudyPlanConflictBackup = { ...entry, ownerUid: uid };
   const next = [stamped, ...safeExisting].slice(0, 10);
   writeJson(`${STUDY_PLAN_BACKUP_PREFIX}${uid}`, next);
+}
+
+function normalizeStoredPomodoroStats(raw: unknown): StoredPomodoroStats {
+  const defaultStats: StoredPomodoroStats = {
+    completedSessions: 0,
+    totalFocusMinutes: 0,
+    lastSessionDate: '',
+  };
+  if (!isPlainRecord(raw)) return defaultStats;
+  const completedRaw =
+    typeof raw.completedSessions === 'number' && Number.isFinite(raw.completedSessions)
+      ? Math.floor(raw.completedSessions)
+      : 0;
+  const completedSessions = Math.min(100000, Math.max(0, completedRaw));
+
+  const minutesRaw =
+    typeof raw.totalFocusMinutes === 'number' && Number.isFinite(raw.totalFocusMinutes)
+      ? Math.floor(raw.totalFocusMinutes)
+      : 0;
+  const totalFocusMinutes =
+    completedSessions === 0
+      ? 0
+      : Math.min(1000000, Math.max(0, minutesRaw));
+
+  const rawDate =
+    typeof raw.lastSessionDate === 'string' ? raw.lastSessionDate.trim() : '';
+  const lastSessionDate = DATE_YYYY_MM_DD_RE.test(rawDate) ? rawDate : '';
+
+  return {
+    completedSessions,
+    totalFocusMinutes,
+    lastSessionDate,
+  };
+}
+
+function isValidStoredSyncOp(op: unknown): op is PendingSyncOperation {
+  if (!isPlainRecord(op)) return false;
+  if (typeof op.key !== 'string' || !op.key.trim()) return false;
+  if (typeof op.queuedAt !== 'string') return false;
+  if (typeof op.kind !== 'string' || !VALID_SYNC_OP_KINDS.has(op.kind as PendingSyncOperation['kind'])) {
+    return false;
+  }
+
+  switch (op.kind) {
+    case 'assignment_upsert':
+      return normalizeStoredAssignment(op.assignment) !== null && typeof op.isNew === 'boolean';
+    case 'assignment_toggle':
+      return (
+        typeof op.assignmentId === 'string' &&
+        op.assignmentId.trim().length > 0 &&
+        typeof op.completed === 'boolean'
+      );
+    case 'assignment_delete':
+      return typeof op.assignmentId === 'string' && op.assignmentId.trim().length > 0;
+    case 'todo_upsert':
+      return normalizeStoredTodo(op.todo) !== null && typeof op.isNew === 'boolean';
+    case 'todo_toggle':
+      return (
+        typeof op.todoId === 'string' &&
+        op.todoId.trim().length > 0 &&
+        typeof op.completed === 'boolean'
+      );
+    case 'todo_delete':
+      return typeof op.todoId === 'string' && op.todoId.trim().length > 0;
+    case 'pomodoro_stats_save':
+      return isPlainRecord(op.stats);
+    case 'study_plan_save':
+      return normalizeStoredStudyPlan(op.plan) !== null;
+    default:
+      return false;
+  }
+}
+
+function sanitizePendingSyncOps(
+  ops: PendingSyncOperation[]
+): PendingSyncOperation[] {
+  return ops.filter(isValidStoredSyncOp).map((op) => {
+    let nextOp = op;
+    if (typeof op.failedError === 'string' && op.failedError.length > 0) {
+      nextOp = {
+        ...nextOp,
+        failedError: sanitizeUiErrorMessage(
+          op.failedError,
+          'Cloud sync encountered an issue. Your changes remain saved on this device.'
+        ),
+      };
+    }
+    if (
+      nextOp.kind === 'study_plan_save' &&
+      nextOp.conflict &&
+      typeof nextOp.conflict.message === 'string'
+    ) {
+      nextOp = {
+        ...nextOp,
+        conflict: {
+          ...nextOp.conflict,
+          message: sanitizeUiErrorMessage(
+            nextOp.conflict.message,
+            'Your study plan changed on another device. Both versions are preserved for review.'
+          ),
+        },
+      };
+    }
+    return nextOp;
+  });
 }
 
 export function loadSyncQueue(
@@ -257,7 +531,8 @@ export function loadSyncQueue(
 ): PendingSyncOperation[] {
   const uid = cleanStorageUid(userId);
   if (!uid) return [];
-  return readJson<PendingSyncOperation[]>(`${SYNC_QUEUE_PREFIX}${uid}`, []);
+  const raw = readJson<unknown>(`${SYNC_QUEUE_PREFIX}${uid}`, []);
+  return Array.isArray(raw) ? sanitizePendingSyncOps(raw as PendingSyncOperation[]) : [];
 }
 
 export function saveSyncQueue(
@@ -266,7 +541,7 @@ export function saveSyncQueue(
 ): void {
   const uid = cleanStorageUid(userId);
   if (!uid) return;
-  writeJson(`${SYNC_QUEUE_PREFIX}${uid}`, queue);
+  writeJson(`${SYNC_QUEUE_PREFIX}${uid}`, sanitizePendingSyncOps(queue));
 }
 
 export function getNotifiedMap(
@@ -274,7 +549,18 @@ export function getNotifiedMap(
 ): Record<string, string> {
   const uid = cleanStorageUid(userId);
   if (!uid) return {};
-  return readJson<Record<string, string>>(`${NOTIFIED_PREFIX}${uid}`, {});
+  const raw = readJson<unknown>(`${NOTIFIED_PREFIX}${uid}`, {});
+  if (!isPlainRecord(raw)) return {};
+  const safeMap: Record<string, string> = {};
+  for (const key of Object.keys(raw)) {
+    const cleanKey = key.trim();
+    if (!cleanKey || UNSAFE_OBJECT_KEYS.has(cleanKey)) continue;
+    const val = raw[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      safeMap[cleanKey] = val;
+    }
+  }
+  return safeMap;
 }
 
 export function markAssignmentNotified(
@@ -282,9 +568,11 @@ export function markAssignmentNotified(
   assignmentId: string
 ): void {
   const uid = cleanStorageUid(userId);
-  if (!uid || typeof assignmentId !== 'string' || !assignmentId.trim()) return;
+  if (!uid || typeof assignmentId !== 'string') return;
+  const cleanId = assignmentId.trim();
+  if (!cleanId || cleanId.length > 128 || UNSAFE_OBJECT_KEYS.has(cleanId)) return;
   const map = getNotifiedMap(uid);
-  map[assignmentId.trim()] = new Date().toISOString();
+  map[cleanId] = new Date().toISOString();
   writeJson(`${NOTIFIED_PREFIX}${uid}`, map);
 }
 
@@ -304,7 +592,8 @@ export function loadPomodoroStats(
   };
   const uid = cleanStorageUid(userId);
   if (!uid) return defaultStats;
-  return readJson<StoredPomodoroStats>(`${POMODORO_PREFIX}${uid}`, defaultStats);
+  const raw = readJson<unknown>(`${POMODORO_PREFIX}${uid}`, defaultStats);
+  return normalizeStoredPomodoroStats(raw);
 }
 
 export function savePomodoroStats(
@@ -313,14 +602,29 @@ export function savePomodoroStats(
 ): void {
   const uid = cleanStorageUid(userId);
   if (!uid) return;
-  writeJson(`${POMODORO_PREFIX}${uid}`, stats);
+  writeJson(`${POMODORO_PREFIX}${uid}`, normalizeStoredPomodoroStats(stats));
 }
 
 export function loadChatHistory(userId: string | null | undefined): ChatMessage[] {
   const uid = cleanStorageUid(userId);
   if (!uid) return [];
-  const raw = readJson<ChatMessage[]>(`${CHAT_PREFIX}${uid}`, []);
-  return Array.isArray(raw) ? raw : [];
+  const raw = readJson<unknown>(`${CHAT_PREFIX}${uid}`, []);
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((entry): entry is ChatMessage => {
+      if (!isPlainRecord(entry)) return false;
+      if (typeof entry.id !== 'string' || !entry.id.trim()) return false;
+      if (entry.role !== 'user' && entry.role !== 'model') return false;
+      if (typeof entry.text !== 'string' || !entry.text.trim()) return false;
+      if (typeof entry.timestamp !== 'string') return false;
+      return true;
+    })
+    .map((entry) => ({
+      id: entry.id,
+      role: entry.role,
+      text: entry.text,
+      timestamp: entry.timestamp,
+    }));
 }
 
 export function saveChatHistory(
@@ -332,4 +636,68 @@ export function saveChatHistory(
   writeJson(`${CHAT_PREFIX}${uid}`, messages);
 }
 
+export interface LogoutStorageCleanupResult {
+  chatCleared: boolean;
+  cachesCleared: boolean;
+  preservedForPendingSync: boolean;
+}
+
+function removeStorageKeySafe(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
+/**
+ * Clears local student data for the signing-out UID only, subject to strict safety rules:
+ * - Always removes local-only AI chat history (`sat_chat_v1_<uid>`).
+ * - Removes synced entity caches ONLY when zero pending offline sync operations exist
+ *   for that UID; otherwise preserves the sync queue and all local data needed for sync.
+ * - Never touches other UIDs' keys or device preferences (such as remembered email).
+ */
+export function clearUserLocalStorageOnLogout(
+  userId: string | null | undefined,
+  options?: { syncQueue?: PendingSyncOperation[] }
+): LogoutStorageCleanupResult {
+  const uid = cleanStorageUid(userId);
+  if (!uid) {
+    return {
+      chatCleared: false,
+      cachesCleared: false,
+      preservedForPendingSync: false,
+    };
+  }
+
+  // Local-only chat history is never synced and can always be removed on explicit logout.
+  removeStorageKeySafe(`${CHAT_PREFIX}${uid}`);
+
+  const storedQueue = loadSyncQueue(uid);
+  const callerQueue = Array.isArray(options?.syncQueue) ? options.syncQueue : [];
+  const hasPendingSyncOps = storedQueue.length > 0 || callerQueue.length > 0;
+
+  if (hasPendingSyncOps) {
+    return {
+      chatCleared: true,
+      cachesCleared: false,
+      preservedForPendingSync: true,
+    };
+  }
+
+  removeStorageKeySafe(`${ASSIGNMENTS_PREFIX}${uid}`);
+  removeStorageKeySafe(`${TODOS_PREFIX}${uid}`);
+  removeStorageKeySafe(`${STUDY_PLAN_PREFIX}${uid}`);
+  removeStorageKeySafe(`${STUDY_PLAN_META_PREFIX}${uid}`);
+  removeStorageKeySafe(`${STUDY_PLAN_BACKUP_PREFIX}${uid}`);
+  removeStorageKeySafe(`${SYNC_QUEUE_PREFIX}${uid}`);
+  removeStorageKeySafe(`${NOTIFIED_PREFIX}${uid}`);
+  removeStorageKeySafe(`${POMODORO_PREFIX}${uid}`);
+
+  return {
+    chatCleared: true,
+    cachesCleared: true,
+    preservedForPendingSync: false,
+  };
+}
 

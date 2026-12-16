@@ -1,4 +1,5 @@
 import React from 'react';
+import { sanitizeUiErrorMessage } from '../utils/errorSanitization';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -17,7 +18,10 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return {
       hasError: true,
-      message: error.message || 'An unexpected error occurred.',
+      message: sanitizeUiErrorMessage(
+        error?.message,
+        'An unexpected error occurred. Your local assignments remain saved on this device.'
+      ),
     };
   }
 

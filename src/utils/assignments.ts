@@ -8,6 +8,7 @@ import type {
   Priority,
 } from '../types';
 import { validateEmailAddress } from './auth';
+import { generateSecureToken } from './random';
 
 // Validation bounds synchronized with firebase-blueprint.json & firestore.rules
 export const SUBJECT_MAX_LENGTH = 80;
@@ -257,12 +258,7 @@ export const CAPTCHA_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
  * Generates an unambiguous alphanumeric CAPTCHA challenge (excludes 0, O, 1, I).
  */
 export function generateCaptchaText(length = 5): string {
-  let result = '';
-  for (let i = 0; i < length; i += 1) {
-    const index = Math.floor(Math.random() * CAPTCHA_CHARSET.length);
-    result += CAPTCHA_CHARSET[index];
-  }
-  return result;
+  return generateSecureToken(CAPTCHA_CHARSET, length);
 }
 
 /**

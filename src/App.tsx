@@ -23,12 +23,14 @@ import {
   signOutFirebase,
 } from './firebase';
 import type { ActiveTab, AssignmentFilter, StudentUser } from './types';
-import { parseEmailActionParams } from './utils/auth';
+import { VERIFY_EMAIL_PATH, parseEmailActionParams } from './utils/auth';
 import {
   AUTH_BROADCAST_CHANNEL_NAME,
   isCrossTabUidMismatch,
   parseCrossTabAuthMessage,
 } from './utils/sessionIsolation';
+import { sanitizeUiErrorMessage } from './utils/errorSanitization';
+import { clearUserLocalStorageOnLogout } from './utils/storage';
 import { PlannerProvider, usePlanner } from './context/PlannerContext';
 import { AuthScreen } from './components/AuthScreen';
 import { EmailVerificationPage } from './components/EmailVerificationPage';
@@ -109,7 +111,13 @@ const PlannerWorkspace: React.FC<{ onLogout: () => Promise<void> }> = ({
     }
   };
 
-  const syncAlertMessage = syncStatus.lastError || subscriptionError;
+  const rawSyncAlertMessage = syncStatus.lastError || subscriptionError;
+  const syncAlertMessage = rawSyncAlertMessage
+    ? sanitizeUiErrorMessage(
+        rawSyncAlertMessage,
+        'Cloud sync encountered an issue. Working from your saved device copy.'
+      )
+    : null;
 
   return (
     <div className="min-h-screen bg-[#F8F9FB] text-[#111827] flex flex-col md:flex-row">
@@ -724,6 +732,15 @@ export default function App() {
     }
   }, []);
 
+  // Scrub sensitive single-use verification action params (oobCode, apiKey, continueUrl) from URL history
+  useEffect(() => {
+    if (typeof window === 'undefined' || !emailActionParams.isVerifyRoute) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('oobCode') || params.has('apiKey') || params.has('continueUrl')) {
+      window.history.replaceState({}, '', VERIFY_EMAIL_PATH);
+    }
+  }, [emailActionParams.isVerifyRoute]);
+
   // Cross-tab auth reconciliation via BroadcastChannel + storage event listener
   // (keeps default Firebase persistence unchanged while immediately isolating stale tabs)
   useEffect(() => {
@@ -902,6 +919,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    const logoutUid = activeUidRef.current;
     // Immediately bump epoch & clear private UI state before awaiting Firebase signOut
     authEpochRef.current += 1;
     const logoutEpoch = authEpochRef.current;
@@ -913,6 +931,7 @@ export default function App() {
     setUnverifiedEmail(null);
     setFirebaseUid(null);
     broadcastAuthState(null);
+    clearUserLocalStorageOnLogout(logoutUid);
 
     try {
       await signOutFirebase();

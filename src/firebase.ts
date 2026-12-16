@@ -1,4 +1,5 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseApp } from 'firebase/app';
+import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
 import {
   applyActionCode,
   checkActionCode,
@@ -62,6 +63,7 @@ import {
   extractServerVersion,
   isStudyPlanConflictError,
 } from './utils/studyPlanConcurrency';
+import { sanitizeFirestoreError } from './utils/errorSanitization';
 
 export {
   STUDY_PLAN_MAX_DAYS,
@@ -75,6 +77,28 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 
+// Enable App Check debug token in local development / localhost
+if (typeof window !== 'undefined' && (process.env.NODE_ENV === 'development' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+  try {
+    (window as unknown as { FIREBASE_APPCHECK_DEBUG_TOKEN?: boolean | string }).FIREBASE_APPCHECK_DEBUG_TOKEN =
+      (firebaseConfig as { appCheckDebugToken?: string }).appCheckDebugToken ?? true;
+  } catch {
+    // Ignore debug token assignment errors
+  }
+}
+
+try {
+  const appCheckSiteKey = (firebaseConfig as { appCheckSiteKey?: string }).appCheckSiteKey;
+  if (appCheckSiteKey && typeof window !== 'undefined') {
+    initializeAppCheck(app, {
+      provider: new ReCaptchaV3Provider(appCheckSiteKey),
+      isTokenAutoRefreshEnabled: true,
+    });
+  }
+} catch {
+  // App Check initialization failure is non-blocking (enforcement disabled in console)
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -85,64 +109,28 @@ export enum OperationType {
 }
 
 export interface FirestoreErrorInfo {
-  error: string;
+  code: string;
   operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
+  message: string;
 }
 
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null,
-  expectedUserId?: string
+  _path: string | null,
+  _expectedUserId?: string
 ): never {
-  const code =
-    typeof error === 'object' && error !== null && 'code' in error
-      ? String((error as { code?: unknown }).code || '')
-      : '';
-  const current = auth.currentUser;
-  const matchesExpected = !expectedUserId || current?.uid === expectedUserId;
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: matchesExpected
-      ? {
-          userId: current?.uid,
-          email: current?.email,
-          emailVerified: current?.emailVerified,
-          isAnonymous: current?.isAnonymous,
-          tenantId: current?.tenantId,
-          providerInfo:
-            current?.providerData?.map((provider) => ({
-              providerId: provider.providerId,
-              email: provider.email,
-            })) || [],
-        }
-      : {
-          userId: expectedUserId,
-          email: null,
-          emailVerified: null,
-          isAnonymous: null,
-          tenantId: null,
-          providerInfo: [],
-        },
-    operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  const err = new Error(JSON.stringify(errInfo));
-  if (code) {
-    (err as { code?: string }).code = code;
+  const sanitized = sanitizeFirestoreError(error);
+  console.error(
+    'Firestore Error:',
+    JSON.stringify({
+      operationType,
+      code: sanitized.code || 'unknown',
+    })
+  );
+  const err = new Error(sanitized.message);
+  if (sanitized.code) {
+    (err as { code?: string }).code = sanitized.code;
   }
   throw err;
 }

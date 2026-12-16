@@ -1,4 +1,5 @@
 import type { TodoItem } from '../types';
+import { generateSecureId } from './random';
 
 export const TODO_TEXT_MAX_LENGTH = 160;
 
@@ -25,9 +26,8 @@ export function createTodoItem(
   now: Date = new Date()
 ): TodoItem {
   const timestamp = now.toISOString();
-  const suffix = Math.random().toString(36).slice(2, 8);
   return {
-    id: `todo_${now.getTime()}_${suffix}`,
+    id: generateSecureId('todo', now.getTime(), 8),
     userId,
     text: text.trim().slice(0, TODO_TEXT_MAX_LENGTH),
     completed: false,

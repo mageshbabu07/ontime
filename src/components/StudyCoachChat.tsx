@@ -3,6 +3,7 @@ import { Bot, Loader2, Send, Trash2, WifiOff } from 'lucide-react';
 import type { ChatMessage } from '../types';
 import { auth, fetchWithFirebaseAuth } from '../firebase';
 import { loadChatHistory, saveChatHistory } from '../utils/storage';
+import { sanitizeUiErrorMessage } from '../utils/errorSanitization';
 import { usePlanner } from '../context/PlannerContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
@@ -153,21 +154,29 @@ export const StudyCoachChat: React.FC = () => {
       if (!isStillCurrent()) return;
 
       if (!response.ok) {
-        const serverMsg =
+        const rawServerMsg =
           typeof data?.error === 'string' && data.error.trim()
             ? data.error.trim()
             : null;
         if (response.status === 401) {
           throw new Error(
-            serverMsg || 'Your session could not be verified. Please sign in again.'
+            sanitizeUiErrorMessage(
+              rawServerMsg,
+              'Your session could not be verified. Please sign in again.'
+            )
           );
         }
         if (response.status === 403) {
           throw new Error(
-            serverMsg || 'Please verify your email address before using Study Coach.'
+            sanitizeUiErrorMessage(
+              rawServerMsg,
+              'Please verify your email address before using Study Coach.'
+            )
           );
         }
-        throw new Error(serverMsg || 'Could not reach Study Coach.');
+        throw new Error(
+          sanitizeUiErrorMessage(rawServerMsg, 'Could not reach Study Coach.')
+        );
       }
 
       const modelTurn: ChatMessage = {
@@ -196,7 +205,9 @@ export const StudyCoachChat: React.FC = () => {
           'You are offline right now. Reconnect to the internet to continue chatting with Study Coach.'
         );
       } else {
-        setErrorMsg(msg || 'Unable to send message.');
+        setErrorMsg(
+          sanitizeUiErrorMessage(msg, 'Unable to send message.')
+        );
       }
     } finally {
       if (abortControllerRef.current === controller) {

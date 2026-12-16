@@ -6,6 +6,7 @@ import {
   STUDY_PLAN_MAX_DAYS,
   STUDY_PLAN_MAX_TASKS_PER_DAY,
 } from '../utils/studyPlanConcurrency';
+import { sanitizeUiErrorMessage } from '../utils/errorSanitization';
 import { usePlanner } from '../context/PlannerContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
@@ -53,6 +54,30 @@ export function validateReceivedStudyPlan(raw: unknown): StudyPlanResponse {
         `The generated study plan exceeded the maximum of ${STUDY_PLAN_MAX_TASKS_PER_DAY} focused study blocks per day. Your existing saved plan was kept—please try generating again.`
       );
     }
+    for (const taskItem of d.tasks) {
+      if (typeof taskItem !== 'object' || taskItem === null || Array.isArray(taskItem)) {
+        throw new Error(
+          'The generated study plan included an invalid study block. Your existing saved plan was kept—please try again.'
+        );
+      }
+      const t = taskItem as {
+        assignmentTitle?: unknown;
+        subject?: unknown;
+        duration?: unknown;
+      };
+      if (
+        typeof t.assignmentTitle !== 'string' ||
+        !t.assignmentTitle.trim() ||
+        typeof t.subject !== 'string' ||
+        !t.subject.trim() ||
+        typeof t.duration !== 'string' ||
+        !t.duration.trim()
+      ) {
+        throw new Error(
+          'The generated study plan included an invalid study block. Your existing saved plan was kept—please try again.'
+        );
+      }
+    }
   }
   return obj as StudyPlanResponse;
 }
@@ -71,35 +96,45 @@ export async function parseStudyPlanApiResponse(
   }
 
   if (!response.ok) {
-    const serverMsg =
+    const rawServerMsg =
       typeof data?.error === 'string' && data.error.trim()
         ? data.error.trim()
         : null;
     if (response.status === 401) {
       throw new Error(
-        serverMsg ||
+        sanitizeUiErrorMessage(
+          rawServerMsg,
           'Your session could not be verified. Please sign in again and retry.'
+        )
       );
     }
     if (response.status === 403) {
       throw new Error(
-        serverMsg ||
+        sanitizeUiErrorMessage(
+          rawServerMsg,
           'Please verify your email address before generating a study plan.'
+        )
       );
     }
     if (response.status === 422) {
       throw new Error(
-        serverMsg ||
+        sanitizeUiErrorMessage(
+          rawServerMsg,
           'The generated study plan did not meet the 7-day, 2-block schedule limits. Your existing saved plan was kept—please try again.'
+        )
       );
     }
     if (response.status === 504) {
       throw new Error(
-        serverMsg ||
+        sanitizeUiErrorMessage(
+          rawServerMsg,
           'The study planner request timed out. Your existing saved plan was kept—please try again.'
+        )
       );
     }
-    throw new Error(serverMsg || 'Could not generate your study plan.');
+    throw new Error(
+      sanitizeUiErrorMessage(rawServerMsg, 'Could not generate your study plan.')
+    );
   }
 
   return validateReceivedStudyPlan(data?.plan);
@@ -207,7 +242,9 @@ export const StudyPlanView: React.FC<StudyPlanViewProps> = ({
           'You are offline right now. Connect to the internet to generate a Gemini study plan—your assignments remain safely saved on your device.'
         );
       } else {
-        setErrorMsg(msg || 'Unable to generate study plan.');
+        setErrorMsg(
+          sanitizeUiErrorMessage(msg, 'Unable to generate study plan.')
+        );
       }
     } finally {
       if (abortControllerRef.current === controller) {
