@@ -753,9 +753,9 @@ export function plannerReducer(
       const statusNotice =
         currentPhase === 'focus'
           ? action.completedAssignmentTitle
-            ? `Focus block done for "${action.completedAssignmentTitle}". Time for a ${POMODORO_PHASE_LABELS[nextPhase].toLowerCase()}.`
-            : `Focus block complete. Time for a ${POMODORO_PHASE_LABELS[nextPhase].toLowerCase()}.`
-          : 'Break finished. Ready for your next focus block.';
+            ? `Focus session completed for "${action.completedAssignmentTitle}". Time for a ${POMODORO_PHASE_LABELS[nextPhase].toLowerCase()}.`
+            : `Focus session completed. Time for a ${POMODORO_PHASE_LABELS[nextPhase].toLowerCase()}.`
+          : 'Break finished. Ready for your next focus session.';
 
       return {
         ...state,

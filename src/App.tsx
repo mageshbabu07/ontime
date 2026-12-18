@@ -63,7 +63,7 @@ const SIDEBAR_NAV: {
 }[] = [
   { id: 'assignments', label: 'Dashboard', Icon: LayoutDashboard },
   { id: 'plan', label: 'Study Plan', Icon: CalendarDays },
-  { id: 'focus', label: 'Focus Timer', Icon: Timer },
+  { id: 'focus', label: 'Focus Time', Icon: Timer },
   { id: 'coach', label: 'Study Coach', Icon: MessageSquare },
 ];
 
@@ -519,7 +519,7 @@ const PlannerWorkspace: React.FC<{ onLogout: () => Promise<void> }> = ({
                 </section>
               </div>
 
-              {/* Right Column: Task Schedule + Notice Board + Pomodoro Timer + Quick To-Do */}
+              {/* Right Column: Task Schedule + Notice Board + Focus Time + Quick To-Do */}
               <div className="xl:col-span-4 space-y-6">
                 <ScheduleNoticeRail
                   onFocusRequested={scrollToPomodoroOnMobile}
@@ -541,7 +541,7 @@ const PlannerWorkspace: React.FC<{ onLogout: () => Promise<void> }> = ({
             </div>
           )}
 
-          {/* DEDICATED FOCUS TIMER VIEW */}
+          {/* DEDICATED FOCUS TIME VIEW */}
           {activeTab === 'focus' && (
             <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
               <div className="lg:col-span-6">
@@ -556,7 +556,7 @@ const PlannerWorkspace: React.FC<{ onLogout: () => Promise<void> }> = ({
                   Focus queue
                 </h2>
                 <p className="mt-1 text-xs text-[#6B7280]">
-                  Choose any pending assignment to start a 25-minute sprint.
+                  Choose any pending assignment to start a 25-minute focus session.
                 </p>
 
                 {pendingAssignments.length > 0 ? (
@@ -587,7 +587,7 @@ const PlannerWorkspace: React.FC<{ onLogout: () => Promise<void> }> = ({
                   </div>
                 ) : (
                   <p className="mt-4 text-sm text-[#6B7280]">
-                    All assignments are completed. Start a general study session anytime.
+                    All assignments are completed. Start a general focus session anytime.
                   </p>
                 )}
               </section>

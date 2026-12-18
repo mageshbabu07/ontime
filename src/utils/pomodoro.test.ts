@@ -6,6 +6,7 @@ import {
   getPomodoroProgress,
   pickDefaultFocusAssignmentId,
   POMODORO_DURATIONS_SEC,
+  POMODORO_PHASE_LABELS,
 } from './pomodoro';
 
 test('formatTimerSeconds formats MM:SS and clamps negative values', () => {
@@ -40,4 +41,10 @@ test('pickDefaultFocusAssignmentId retains valid pending selection and falls bac
   assert.equal(pickDefaultFocusAssignmentId(pending, 'completed_id'), 'a1');
   assert.equal(pickDefaultFocusAssignmentId(pending, null), 'a1');
   assert.equal(pickDefaultFocusAssignmentId([], 'a1'), null);
+});
+
+test('POMODORO_PHASE_LABELS uses Focus Time terminology: Focus, Short break, Rest break', () => {
+  assert.equal(POMODORO_PHASE_LABELS.focus, 'Focus');
+  assert.equal(POMODORO_PHASE_LABELS.short_break, 'Short break');
+  assert.equal(POMODORO_PHASE_LABELS.long_break, 'Rest break');
 });

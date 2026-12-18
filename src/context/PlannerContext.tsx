@@ -690,15 +690,15 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       try {
         new Notification(
           completedPhase === 'focus'
-            ? 'Pomodoro focus complete'
-            : 'Break time finished',
+            ? 'Focus session completed'
+            : 'Short break finished',
           {
             body:
               completedPhase === 'focus'
                 ? activeAssignment
                   ? `Focus block done for "${activeAssignment.title}".`
-                  : 'Focus block complete. Time for a break.'
-                : 'Break finished. Ready for your next focus block.',
+                  : 'Focus session completed. Time for a break.'
+                : 'Break finished. Ready for your next focus session.',
             tag: 'pomodoro-phase-complete',
           }
         );

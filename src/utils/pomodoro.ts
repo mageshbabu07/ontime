@@ -11,7 +11,7 @@ export const POMODORO_DURATIONS_SEC: Record<PomodoroPhase, number> = {
 export const POMODORO_PHASE_LABELS: Record<PomodoroPhase, string> = {
   focus: 'Focus',
   short_break: 'Short break',
-  long_break: 'Long break',
+  long_break: 'Rest break',
 };
 
 export interface PomodoroStats {
