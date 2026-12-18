@@ -634,6 +634,22 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
       const notified = getNotifiedMap(user.uid);
       for (const item of state.assignments) {
         if (item.userId !== user.uid) continue;
+                const overdueKey = `overdue-${item.id}`;
+        if (
+          !item.completed &&
+          getDeadlineStatus(item, currentNow) === 'overdue' &&
+          !notified[overdueKey]
+        ) {
+          try {
+            new Notification('Assignment overdue', {
+              body: `${item.subject}: ${item.title}`,
+              tag: `overdue-${item.id}`,
+            });
+            markAssignmentNotified(user.uid, overdueKey);
+          } catch {
+            // Ignore notification failures in restricted webviews
+          }
+        }
         if (isDueWithin24Hours(item, currentNow) && !notified[item.id]) {
           try {
             new Notification('Assignment due within 24 hours', {
