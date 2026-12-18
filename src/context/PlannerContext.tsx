@@ -888,6 +888,15 @@ export const PlannerProvider: React.FC<PlannerProviderProps> = ({
     });
   }, [user, state.activeUid]);
 
+    // Remove demo assignments (IDs starting with "sample_") left over from the old sample feature.
+  useEffect(() => {
+    if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
+    for (const item of state.assignments) {
+      if (item.id.startsWith('sample_') && item.userId === user.uid) {
+        deleteAssignment(item);
+      }
+    }
+  }, [user, state.activeUid, state.assignments, deleteAssignment]);
   const addTodo = useCallback(
     (text: string) => {
       if (!user || hydratedUidRef.current !== user.uid || state.activeUid !== user.uid) return;
