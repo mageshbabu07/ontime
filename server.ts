@@ -858,7 +858,7 @@ export function createApp(options: CreateAppOptions = {}) {
       const response = await withGeminiDeadline(
         (abortSignal) =>
           ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-3.1-flash-lite',
             contents: prompt,
             config: {
               abortSignal,
@@ -1023,7 +1023,7 @@ export function createApp(options: CreateAppOptions = {}) {
       const response = await withGeminiDeadline(
         (abortSignal) => {
           const chat = ai.chats.create({
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-3.1-flash-lite',
             history,
             config: {
               systemInstruction: CHAT_SYSTEM_INSTRUCTION,
