@@ -504,15 +504,7 @@ const PlannerWorkspace: React.FC<{ onLogout: () => Promise<void> }> = ({
                           <span>Add assignment</span>
                         </button>
 
-                        {assignments.length === 0 && (
-                          <button
-                            type="button"
-                            onClick={loadSampleAssignments}
-                            className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-[#374151] hover:bg-slate-50 transition-colors"
-                          >
-                            Load sample assignments
-                          </button>
-                        )}
+                       
                       </div>
                     </div>
                   )}
